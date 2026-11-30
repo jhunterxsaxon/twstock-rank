@@ -576,6 +576,11 @@
   var FUND_COLS = [
     ['代號', 'id', ASC, function (r) { return tdText(esc(r.id)); }],
     ['名稱', 'name', ASC, function (r) { return tdText(esc(r.name)); }],
+    /* ★ close 不是 fundamental.json 的欄位，是 fundRows() 從
+       latest.json 併進每一列的（見 slot()）。它是**實際收盤價**，
+       不是技術面那個還原股價。 */
+    ['收盤價', 'close', DESC,
+      function (r) { return tdText(fnum(r.close)); }],
     ['本益比', 'per', ASC, function (r) { return tdText(fnum(r.per)); }],
     ['股價淨值比', 'pbr', ASC, function (r) { return tdText(fnum(r.pbr)); }],
     ['殖利率', 'yield_pct', DESC, function (r) {
@@ -628,8 +633,14 @@
     var ed = epsDates[epsDates.length - 1];
     var ry = revYms[revYms.length - 1];
     var byId = {};
+    /* ★ 收盤價從 latest.json 併進來（快取過，呼叫很便宜）。
+       併成一般欄位之後，fundSorter 的 cmpNum 就自動適用 ——
+       沒有收盤價的（已下市但財報還在）會排到最後，不會被當成 0。 */
+    var px = closeMap();
     function slot(id) {
-      if (!byId[id]) byId[id] = { id: id, name: nm[id] || '' };
+      if (!byId[id]) {
+        byId[id] = { id: id, name: nm[id] || '', close: px[id] };
+      }
       return byId[id];
     }
     ((o.eps || {})[ed] || []).forEach(function (r) {
@@ -682,6 +693,10 @@
       + '<p class="muted">金額單位為<b>億元</b>（官方原始資料是千元，'
       + '此處僅在顯示時換算）。虧損的公司沒有本益比，顯示「—」而不是 0，'
       + '排序時一律排在最後。</p>'
+      + '<p class="muted">★ <b>收盤價是 '
+      + esc((S.latest && S.latest.date) || '—')
+      + ' 的收盤價，不是現價</b>，也不是還原股價 —— 和技術面那頁的'
+      + '「還原收盤」不一定相同（剛除權息的股票會差一截）。</p>'
       + '</div>';
 
     /* ★ 排序下拉選單拿掉了 —— 改成直接點表頭。
@@ -776,6 +791,12 @@
         return (x < y ? -1 : x > y ? 1 : 0) * dir;
       };
     }
+    /* ★ px（實際收盤價）不在 o.fields 裡 —— 它來自 latest.json，
+       所以不能走 idx[key]，要單獨查表。 */
+    if (key === 'px') {
+      var pm = closeMap();
+      return function (a, b) { return cmpNum(pm[a[0]], pm[b[0]], dir); };
+    }
     var si = idx[key];
     return function (a, b) { return cmpNum(a[si], b[si], dir); };
   }
@@ -790,8 +811,13 @@
 
     var html = '<div class="card"><h2>技術面</h2>'
       + '<p class="muted">從本站累積的官方價量算出來的衍生數值，'
-      + '可公開散布。價格為<b>還原股價</b>（已調整除權息），'
-      + '與看盤軟體上的成交價不同 —— 拿去對 K 線會對不上，那是正常的。</p>'
+      + '可公開散布。</p>'
+      + '<p class="muted">★ <b>這一頁有兩種價格，不要混用。</b>'
+      + '<b>收盤價</b>是官方當天公布的實際收盤價。'
+      + '<b>還原收盤</b>以及它右邊所有指標（均線、乖離、KD、RSI、'
+      + 'MACD、布林、ATR…）算的都是<b>還原股價</b>（已調整除權息）。'
+      + '剛除權息過的股票兩欄會不一樣，那是正常的 —— 指標必須用'
+      + '還原股價才連續，但拿還原收盤去對看盤軟體的 K 線會對不上。</p>'
       + '<dl class="kv">'
       + '<dt>資料日期</dt><dd>' + esc(o.date || '—') + '</dd>'
       + '<dt>累積天數</dt><dd>' + have + ' 個交易日</dd>'
@@ -829,7 +855,9 @@
          而使用者先前選的欄位還存在 S 裡 —— 選了一個不存在的欄位會讓
          idx[key] 變 undefined，整欄比較結果都是 0，排序看起來「沒反應」。 */
     var key = S.techKey;
-    if (key !== 'stock_id' && key !== 'name' && cols.ok.indexOf(key) < 0) {
+    /* ★ px 也要放過，否則點了「收盤價」會被這裡打回第一個指標欄。 */
+    if (key !== 'stock_id' && key !== 'name' && key !== 'px'
+        && cols.ok.indexOf(key) < 0) {
       key = cols.ok[0];
     }
     /* ★ 第一次點的方向
@@ -842,6 +870,7 @@
     var desc = S.techDesc === undefined ? !strKey : S.techDesc;
     var q = (S.techQ || '').trim();
 
+    var pxm = closeMap();
     var rows = o.rows.filter(function (r) {
       if (!q) return true;
       return r[0].indexOf(q) >= 0 || (nm[r[0]] || '').indexOf(q) >= 0;
@@ -866,13 +895,24 @@
         + '>' + esc(label) + '</th>';
     }
     html += '<div class="tablewrap"><table id="tech-table"><thead><tr>'
-      + techTh('stock_id', '代號') + techTh('name', '名稱');
+      + techTh('stock_id', '代號') + techTh('name', '名稱')
+      + techTh('px', '收盤價');
     cols.ok.forEach(function (f) {
-      html += techTh(f, (o.zh || {})[f] || f);
+      /* ★ close 在這一頁一律叫「還原收盤」。
+         technical.json 的 zh 說它是「收盤」，但那份字典是和本機 GUI
+         共用的 core/technical.py 產生的 —— 改那邊會連 GUI 一起改，
+         而 GUI 上的語境不同。所以只在這一頁覆寫顯示名稱。
+         不改名的話，表上會有兩欄都叫「收盤」而數字不一樣。 */
+      html += techTh(f, f === 'close' ? '還原收盤'
+        : ((o.zh || {})[f] || f));
     });
     html += '</tr></thead><tbody>';
     shown.forEach(function (r) {
-      html += '<tr><td>' + esc(r[0]) + '</td><td>' + esc(nm[r[0]] || '') + '</td>';
+      /* 代號、名稱、收盤價，然後才是 cols.ok 那些指標 ——
+         表頭那邊也是這個順序（stock_id / name / px / cols.ok）。 */
+      html += '<tr><td>' + esc(r[0]) + '</td><td>'
+        + esc(nm[r[0]] || '') + '</td>'
+        + '<td class="num">' + fnum(pxm[r[0]]) + '</td>';
       cols.ok.forEach(function (f) {
         var v = r[idx[f]];
         if (v === null || v === undefined) { html += '<td class="num">—</td>'; }
