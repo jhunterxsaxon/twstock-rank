@@ -570,10 +570,23 @@
      ★ fnum/yi 回傳純文字，但 pct() 回傳的是**完整的 <td>**（含漲跌配色）。
      兩者混用正是本檔第 531 行註解警告過的坑，所以這裡統一規定：
      每一欄的函式都回傳完整的 <td>。 */
-  var ASC = 1, DESC = -1;
+  /* ★ NONE = 這一欄不能點排序。目前只有「排名」是這樣 ——
+     排名就是目前排序的順位，點它不會有任何效果，給它 data-sort
+     只會製造「點了沒反應」的錯覺。 */
+  var ASC = 1, DESC = -1, NONE = 0;
   function tdText(v) { return '<td>' + v + '</td>'; }
 
+  /* 顯示筆數。'all' = 全部（約 1,990 檔）。
+     ★ 原本寫死 100 檔 —— 所以用任何欄位排序都只看得到前 100 筆，
+     想看「本益比第 150 名」根本到不了。 */
+  var FUND_NS = [100, 200, 300, 500, 800, 'all'];
+  var FUND_N_DEFAULT = 100;
+  function fundNLabel(v) { return v === 'all' ? '全部' : v + ' 檔'; }
+
   var FUND_COLS = [
+    /* ★ __rank 是 renderFund() 排序後現場編上去的，不是資料裡的欄位。
+       它算在**全市場**上，所以搜尋之後看到的是真正的順位。 */
+    ['排名', '__rank', NONE, function (r) { return tdText(r.__rank); }],
     ['代號', 'id', ASC, function (r) { return tdText(esc(r.id)); }],
     ['名稱', 'name', ASC, function (r) { return tdText(esc(r.name)); }],
     /* ★ close 不是 fundamental.json 的欄位，是 fundRows() 從
@@ -666,14 +679,20 @@
     var key = S.fundKey || FUND_DEFAULT_KEY;
     var desc = S.fundDesc === undefined ? FUND_DEFAULT_DESC : S.fundDesc;
     var q = (S.fundQ || '').trim();
-    var rows = d.rows;
+    /* ★ 先排序 → 編號 → 再篩選（原本是先篩選再排序）。
+       畫面順序完全一樣，但排名變成「在全市場這個排序裡的第幾名」。
+       搜尋「台」的時候看到「第 480 名」，比看到「第 3 名」有用。
+       fundRows() 每次都重建 row 物件，所以寫 __rank 不會殘留。 */
+    var all = d.rows.slice().sort(fundSorter(key, desc));
+    all.forEach(function (r, i) { r.__rank = i + 1; });
+    var rows = all;
     if (q) {
       rows = rows.filter(function (r) {
         return r.id.indexOf(q) >= 0 || (r.name || '').indexOf(q) >= 0;
       });
     }
-    rows = rows.slice().sort(fundSorter(key, desc));
-    var shown = rows.slice(0, 100);
+    var nSel = S.fundN === undefined ? FUND_N_DEFAULT : S.fundN;
+    var shown = rows.slice(0, nSel === 'all' ? rows.length : nSel);
 
     var html = '<div class="card"><h2>基本面</h2>'
       + '<p class="muted">資料來自<b>臺灣證券交易所</b>與<b>證券櫃檯買賣中心</b>'
@@ -697,6 +716,9 @@
       + esc((S.latest && S.latest.date) || '—')
       + ' 的收盤價，不是現價</b>，也不是還原股價 —— 和技術面那頁的'
       + '「還原收盤」不一定相同（剛除權息的股票會差一截）。</p>'
+      + '<p class="muted">★ <b>排名是「目前這個排序」下的順位</b>，'
+      + '不是固定的名次 —— 點別的表頭排名就會重算。它算在全市場上，'
+      + '所以搜尋之後看到的還是真正的名次（例如殖利率第 480 名）。</p>'
       + '</div>';
 
     /* ★ 排序下拉選單拿掉了 —— 改成直接點表頭。
@@ -706,11 +728,26 @@
       + '<span class="muted">點表頭可排序，再點一次反向　</span>'
       + '<label>搜尋　<input id="fund-q" type="search" '
       + 'placeholder="代號或名稱" value="' + esc(q) + '"></label>'
-      + '<span class="muted">　符合 ' + rows.length + ' 檔，顯示前 '
+      + '<label>　顯示　<select id="fund-n">'
+      + FUND_NS.map(function (v) {
+          return '<option value="' + v + '"'
+            + (v === nSel ? ' selected' : '') + '>'
+            + fundNLabel(v) + '</option>';
+        }).join('')
+      + '</select></label>'
+      + '<span class="muted">　符合 ' + rows.length + ' 檔，顯示 '
       + shown.length + ' 檔</span></div>';
 
     html += '<div class="tablewrap"><table id="fund-table"><thead><tr>';
     FUND_COLS.forEach(function (c) {
+      /* ★ 不能排序的欄位不發 data-sort —— 點擊處理只認 th[data-sort]，
+         所以點它不會有任何事發生，而且游標也不會變成可點的手指。 */
+      if (c[2] === NONE) {
+        html += '<th class="nosort" title="排名是目前這個排序下的順位，'
+          + '算在全市場上（搜尋後看到的是真正的名次）">'
+          + esc(c[0]) + '</th>';
+        return;
+      }
       var on = c[1] === key;
       html += '<th data-sort="' + c[1] + '"'
         + (on ? ' class="sorted' + (desc ? ' desc' : '') + '"' : '')
@@ -741,6 +778,11 @@
         else { S.fundKey = k; S.fundDesc = fundCol(k)[2] === -1; }
         renderFund();
       });
+    $('#fund-n').addEventListener('change', function () {
+      S.fundN = this.value === 'all' ? 'all' : (parseInt(this.value, 10)
+        || FUND_N_DEFAULT);
+      renderFund();
+    });
     $('#fund-q').addEventListener('input', function () {
       S.fundQ = this.value;
       renderFund();

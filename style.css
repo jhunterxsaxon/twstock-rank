@@ -153,6 +153,10 @@ thead th {
   cursor: pointer;
   user-select: none;
 }
+/* ★ 不能點排序的表頭（目前只有基本面的「排名」）——
+   thead th 一律是 cursor: pointer，不蓋掉的話游標會變成手指，
+   看起來可以點，點了卻什麼都不會發生。 */
+thead th.nosort { cursor: default; }
 thead th[data-gl] { text-decoration: underline dotted; }
 thead th.sorted::after { content: " ▲"; font-size: 10px; }
 thead th.sorted.desc::after { content: " ▼"; }
