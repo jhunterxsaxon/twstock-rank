@@ -576,12 +576,40 @@
   var ASC = 1, DESC = -1, NONE = 0;
   function tdText(v) { return '<td>' + v + '</td>'; }
 
-  /* 顯示筆數。'all' = 全部（約 1,990 檔）。
-     ★ 原本寫死 100 檔 —— 所以用任何欄位排序都只看得到前 100 筆，
-     想看「本益比第 150 名」根本到不了。 */
-  var FUND_NS = [100, 200, 300, 500, 800, 'all'];
-  var FUND_N_DEFAULT = 100;
-  function fundNLabel(v) { return v === 'all' ? '全部' : v + ' 檔'; }
+  /* 顯示筆數。'all' = 全部（約 1,990 檔）。基本面與技術面共用。
+     ★ 原本兩頁都寫死 100 檔 —— 所以用任何欄位排序都只看得到前
+     100 筆，想看「本益比第 150 名」根本到不了。那不是顯示上限，
+     那是**排序功能只對前 100 筆有效**。
+     ★ 共用是故意的：兩頁一邊 800 一邊 500 沒有任何好處。 */
+  var ROW_NS = [100, 200, 300, 500, 800, 'all'];
+  var ROW_N_DEFAULT = 100;
+  function rowNLabel(v) { return v === 'all' ? '全部' : v + ' 檔'; }
+
+  function rowNSelect(id, nSel) {
+    return '<label>　顯示　<select id="' + id + '">'
+      + ROW_NS.map(function (v) {
+          return '<option value="' + v + '"'
+            + (v === nSel ? ' selected' : '') + '>'
+            + rowNLabel(v) + '</option>';
+        }).join('')
+      + '</select></label>';
+  }
+
+  /* 從下拉的值算出實際要顯示幾筆。'all' 要換成真實筆數，
+     不能讓它變成 0 或 NaN（那會變成一筆都不顯示）。 */
+  function rowLimit(nSel, total) {
+    return nSel === 'all' ? total : (nSel || ROW_N_DEFAULT);
+  }
+
+  /* ★ 不能點排序的表頭。目前只有兩頁的「排名」——
+     排名就是目前排序的順位，點它升冪等於什麼都沒做、降冪等於再點
+     一次目前那一欄。給它 data-sort 只會製造「點了沒反應」的錯覺。
+     連 title 的文字都共用，免得兩頁說法不同步。 */
+  function nosortTh(label) {
+    return '<th class="nosort" title="排名是目前這個排序下的順位，'
+      + '算在全市場上（搜尋後看到的是真正的名次）">'
+      + esc(label) + '</th>';
+  }
 
   var FUND_COLS = [
     /* ★ __rank 是 renderFund() 排序後現場編上去的，不是資料裡的欄位。
@@ -691,8 +719,8 @@
         return r.id.indexOf(q) >= 0 || (r.name || '').indexOf(q) >= 0;
       });
     }
-    var nSel = S.fundN === undefined ? FUND_N_DEFAULT : S.fundN;
-    var shown = rows.slice(0, nSel === 'all' ? rows.length : nSel);
+    var nSel = S.fundN === undefined ? ROW_N_DEFAULT : S.fundN;
+    var shown = rows.slice(0, rowLimit(nSel, rows.length));
 
     var html = '<div class="card"><h2>基本面</h2>'
       + '<p class="muted">資料來自<b>臺灣證券交易所</b>與<b>證券櫃檯買賣中心</b>'
@@ -728,13 +756,7 @@
       + '<span class="muted">點表頭可排序，再點一次反向　</span>'
       + '<label>搜尋　<input id="fund-q" type="search" '
       + 'placeholder="代號或名稱" value="' + esc(q) + '"></label>'
-      + '<label>　顯示　<select id="fund-n">'
-      + FUND_NS.map(function (v) {
-          return '<option value="' + v + '"'
-            + (v === nSel ? ' selected' : '') + '>'
-            + fundNLabel(v) + '</option>';
-        }).join('')
-      + '</select></label>'
+      + rowNSelect('fund-n', nSel)
       + '<span class="muted">　符合 ' + rows.length + ' 檔，顯示 '
       + shown.length + ' 檔</span></div>';
 
@@ -742,12 +764,7 @@
     FUND_COLS.forEach(function (c) {
       /* ★ 不能排序的欄位不發 data-sort —— 點擊處理只認 th[data-sort]，
          所以點它不會有任何事發生，而且游標也不會變成可點的手指。 */
-      if (c[2] === NONE) {
-        html += '<th class="nosort" title="排名是目前這個排序下的順位，'
-          + '算在全市場上（搜尋後看到的是真正的名次）">'
-          + esc(c[0]) + '</th>';
-        return;
-      }
+      if (c[2] === NONE) { html += nosortTh(c[0]); return; }
       var on = c[1] === key;
       html += '<th data-sort="' + c[1] + '"'
         + (on ? ' class="sorted' + (desc ? ' desc' : '') + '"' : '')
@@ -780,7 +797,7 @@
       });
     $('#fund-n').addEventListener('change', function () {
       S.fundN = this.value === 'all' ? 'all' : (parseInt(this.value, 10)
-        || FUND_N_DEFAULT);
+        || ROW_N_DEFAULT);
       renderFund();
     });
     $('#fund-q').addEventListener('input', function () {
@@ -860,6 +877,9 @@
       + 'MACD、布林、ATR…）算的都是<b>還原股價</b>（已調整除權息）。'
       + '剛除權息過的股票兩欄會不一樣，那是正常的 —— 指標必須用'
       + '還原股價才連續，但拿還原收盤去對看盤軟體的 K 線會對不上。</p>'
+      + '<p class="muted">★ <b>排名是「目前這個排序」下的順位</b>，'
+      + '點別的表頭就會重算。它算在全市場上，所以搜尋之後看到的'
+      + '還是真正的名次。</p>'
       + '<dl class="kv">'
       + '<dt>資料日期</dt><dd>' + esc(o.date || '—') + '</dd>'
       + '<dt>累積天數</dt><dd>' + have + ' 個交易日</dd>'
@@ -913,12 +933,19 @@
     var q = (S.techQ || '').trim();
 
     var pxm = closeMap();
-    var rows = o.rows.filter(function (r) {
+    /* ★ 和基本面同一套做法：先排序 → 編號 → 再篩選。
+       畫面順序完全一樣，但排名變成「在全市場這個排序裡的第幾名」。
+       ★ 差別：這一頁的 row 是**陣列**不是物件，不能像基本面那樣
+       把 __rank 塞進去，所以排名放在以代號為鍵的查表裡。 */
+    var all = o.rows.slice().sort(techSorter(key, desc, idx, nm));
+    var rankOf = {};
+    all.forEach(function (r, i) { rankOf[r[0]] = i + 1; });
+    var rows = all.filter(function (r) {
       if (!q) return true;
       return r[0].indexOf(q) >= 0 || (nm[r[0]] || '').indexOf(q) >= 0;
     });
-    rows = rows.slice().sort(techSorter(key, desc, idx, nm));
-    var shown = rows.slice(0, 100);
+    var nSel = S.techN === undefined ? ROW_N_DEFAULT : S.techN;
+    var shown = rows.slice(0, rowLimit(nSel, rows.length));
 
     /* ★ 兩個下拉選單（排序欄位 + 方向）都拿掉了 ——改成直接點表頭。
        原本代號與名稱完全不能排（選單只列指標），現在每一欄都能排，
@@ -927,7 +954,8 @@
       + '<span class="muted">點表頭可排序，再點一次反向　</span>'
       + '<label>　搜尋　<input id="tech-q" type="search" '
       + 'placeholder="代號或名稱" value="' + esc(q) + '"></label>'
-      + '<span class="muted">　符合 ' + rows.length + ' 檔，顯示前 '
+      + rowNSelect('tech-n', nSel)
+      + '<span class="muted">　符合 ' + rows.length + ' 檔，顯示 '
       + shown.length + ' 檔</span></div>';
 
     function techTh(k, label) {
@@ -937,6 +965,7 @@
         + '>' + esc(label) + '</th>';
     }
     html += '<div class="tablewrap"><table id="tech-table"><thead><tr>'
+      + nosortTh('排名')
       + techTh('stock_id', '代號') + techTh('name', '名稱')
       + techTh('px', '收盤價');
     cols.ok.forEach(function (f) {
@@ -952,7 +981,8 @@
     shown.forEach(function (r) {
       /* 代號、名稱、收盤價，然後才是 cols.ok 那些指標 ——
          表頭那邊也是這個順序（stock_id / name / px / cols.ok）。 */
-      html += '<tr><td>' + esc(r[0]) + '</td><td>'
+      html += '<tr><td>' + rankOf[r[0]] + '</td>'
+        + '<td>' + esc(r[0]) + '</td><td>'
         + esc(nm[r[0]] || '') + '</td>'
         + '<td class="num">' + fnum(pxm[r[0]]) + '</td>';
       cols.ok.forEach(function (f) {
@@ -982,6 +1012,11 @@
         }
         renderTech();
       });
+    $('#tech-n').addEventListener('change', function () {
+      S.techN = this.value === 'all' ? 'all' : (parseInt(this.value, 10)
+        || ROW_N_DEFAULT);
+      renderTech();
+    });
     $('#tech-q').addEventListener('input', function () {
       S.techQ = this.value;
       renderTech();
