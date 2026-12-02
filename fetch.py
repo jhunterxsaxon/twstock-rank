@@ -458,6 +458,71 @@ def missing_days(conn, latest):
     return out
 
 
+def auto_repair(conn):
+    """正常抓取之前，先把**比今天更舊**的缺口補完。回傳要寫進 meta 的註記。
+
+    ★ 為什麼需要這個（2026-12-02）
+    GitHub 的排程延遲實測到 14.5 小時：排在台北 21:17 的那一次實際跑在
+    隔天 11:53，排 23:17 的跑在 13:47 —— 13:47 正好是「上市已發布、
+    上櫃還沒」那段。以前要靠使用者手動下 --backfill-* 才補得回來。
+
+    ★★ 兩種缺口的性質完全不同，這是這支函式的全部理由 ★★
+
+    半套交易日（只有單一市場的行情）
+        **最新那天**的半套會自己好 —— 正常路徑是逐市場比對「官方最新
+        日期有沒有在我們的資料裡」（twse_new / tpex_new），所以下一次
+        執行就會把另一半補上。2026-12-01 就是這樣自己好的。
+        但**比今天更舊**的半套永遠不會被發現，因為正常路徑只看官方
+        「現在」的日期。2026-11-24 那次就是這樣，最後是手動補的。
+
+    估值缺口
+        **完全不會自己好。** 正常路徑（_valuations）只抓「現在這一天」
+        的估值，某天抓回來是空的就一直空著 —— 2026-12-01 的當日端點
+        那一刻失敗、退回 openapi，結果兩市都是 0 筆，而基本面那頁的
+        本益比／股價淨值比／殖利率整欄變成「—」，預設排序還是本益比。
+
+    ★ 為什麼界線畫在「今天」而不是「最新有資料的那天」
+    今天的缺口是正常暫態：上市約 13:45 發布、上櫃 16:00，中間那兩小時
+    本來就只有一半。對今天的日期去回補，只會白打一次請求然後被
+    「對方回的日期不是我要的」那道防線擋下來。
+    所以只補 date < 今天。今天的那一份交給下一次執行的正常路徑。
+
+    ★ 失敗一律不中斷正常抓取
+    回補是補救，不是主線。寧可今天的榜單照樣出來、缺口留到下一次，
+    也不要因為補舊帳失敗而整個 run 失敗 —— 那會連今天的資料一起丟掉
+    （而上市當日的資料過了就拿不回來）。
+    """
+    notes = []
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    old_px = [(d, mk) for d, mk in price_gaps(conn) if d < today]
+    old_vl = [d for d, _mk in valuation_gaps(conn) if d < today]
+    if not old_px and not old_vl:
+        return notes
+
+    log("自動補舊缺口…")
+    for d, mk in old_px:
+        # ★ 只有上櫃補得回來（上市沒有依日期查詢的個股日成交）。
+        #   backfill_prices 自己會把這件事講清楚並記進 backfilled.json，
+        #   所以這裡不重複判斷，直接交給它。
+        log(f"  半套交易日 {d}（缺{'上市' if mk == 'twse' else '上櫃'}）")
+        try:
+            backfill_prices(conn, d)
+        except Exception as e:
+            log(f"  ✖ {d} 行情回補失敗（不影響今天的抓取）：{e}")
+            notes.append(f"{d} 的行情自動回補失敗：{e}")
+
+    if old_vl:
+        log(f"  估值缺口 {len(old_vl)} 天：" + "、".join(old_vl))
+        for d in old_vl:
+            try:
+                backfill_valuations(conn, d)
+            except Exception as e:
+                log(f"  ✖ {d} 估值回補失敗（不影響今天的抓取）：{e}")
+                notes.append(f"{d} 的估值自動回補失敗：{e}")
+    return notes
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="每日抓取（官方 OpenAPI）")
     ap.add_argument("--force", action="store_true",
@@ -506,6 +571,16 @@ def main(argv=None):
             None if a.backfill_valuation == "auto" else a.backfill_valuation)
         conn.close()
         return rc
+
+    # ★ 自動補舊缺口要在探測**之前**：探測底下有「兩市都沒有新資料
+    #   -> 結束」的提早返回，而舊缺口正是要在沒有新資料的日子也補。
+    #   整個包在 try 裡 —— 補舊帳失敗絕對不能讓今天的抓取掉下來。
+    try:
+        notes.extend(auto_repair(conn))
+    except Exception as e:
+        log(f"✖ 自動回補整段失敗（不影響今天的抓取）：{e}")
+        traceback.print_exc()
+        notes.append(f"自動回補失敗：{e}")
 
     log("查官方最新交易日…")
     try:

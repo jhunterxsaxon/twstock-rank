@@ -171,6 +171,16 @@ on:
         description: '重算所有歷史榜單'
         type: boolean
         default: false
+      # ★ 用 string 而不是 choice —— 要能填任意日期。
+      #   留空 = 不補（排程觸發時 inputs 都是空的，所以不受影響）。
+      backfill_valuation:
+        description: '補估值缺口：auto（自動找缺口）或 YYYY-MM-DD'
+        type: string
+        default: ''
+      backfill_price:
+        description: '補半套交易日（只有上櫃補得回來）：auto 或 YYYY-MM-DD'
+        type: string
+        default: ''
 
 # 要能 commit 回 repo
 permissions:
@@ -213,7 +223,35 @@ jobs:
         env:
           SCHEDULED_AT: ${{ github.event.schedule }}
           TZ: Asia/Taipei
+          # ★★ 回補的值一定走環境變數，不要用 ${{ }} 內插進 run ★★
+          # ${{ }} 是產生腳本時的字串替換 —— 輸入會被當成 shell 原始碼
+          # 執行（command injection）。force/rebuild 內插的是寫死的字串
+          # '--force'／''，沒有這個問題；日期是自由輸入，有。
+          BF_VAL: ${{ inputs.backfill_valuation }}
+          BF_PX: ${{ inputs.backfill_price }}
         run: |
+          # 只接受空白、auto、或 YYYY-MM-DD 的**形狀**，其他一律拒絕。
+          # 走了環境變數之後本來就不會被當成指令，這一層是擋手滑：
+          # 貼錯成一串網址或指令時立刻停下來，而不是跑完才發現。
+          # ★ 不檢查日期合不合理（2026-13-99 這種會過）——
+          #   那交給 fetch.py 的「對方回的日期不是我要的」那道防線。
+          check() {
+            case "$1" in
+              ""|auto|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+              *) echo "✖ 不接受的回補參數：$1（只能是 auto 或 YYYY-MM-DD）"
+                 exit 1 ;;
+            esac
+          }
+          check "$BF_VAL"
+          check "$BF_PX"
+          # 回補是獨立任務，不和當日抓取混在一起跑 ——
+          # fetch.py 的回補分支本來就會在探測之前 return。
+          if [ -n "$BF_VAL" ]; then
+            exec python fetch.py --backfill-valuation "$BF_VAL"
+          fi
+          if [ -n "$BF_PX" ]; then
+            exec python fetch.py --backfill-price "$BF_PX"
+          fi
           python fetch.py \
             ${{ inputs.force && '--force' || '' }} \
             ${{ inputs.rebuild && '--rebuild' || '' }}
