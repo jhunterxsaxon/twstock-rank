@@ -543,9 +543,34 @@ def dump_glossary():
 
 
 def history_index():
-    """給網頁用的月份索引，讓它知道有哪些月份可以載。"""
+    """給網頁用的月份索引，讓它知道有哪些月份可以載。
+
+    ★ board_dates：每個月有哪些交易日。
+    ★ 名字刻意不叫 board_days —— meta.json 裡的 board_days 是**筆數**
+      （COUNT(DISTINCT date) = 17），不是清單。同名不同義最會害人。
+    歷史排名頁要讓使用者選日期，而「有哪些日期」原本只寫在月檔裡 ——
+    2026-11.json 是 1.7 MB。為了填一個下拉選單而載 1.7 MB 是本末倒置，
+    所以把日期清單提到這個小檔裡。
+    一個日期 12 bytes，五年約 1,250 個交易日 ≈ 15 KB；而且 index.json
+    不在開站必載的四個檔裡（meta/latest/glossary/universe），
+    是點進歷史頁才載。
+
+    ★ 日期直接從已經寫好的月檔讀，不另外查資料庫 ——
+    這支函式在月檔都 dump 完之後才呼叫，讀檔是唯一和「網頁實際載得到
+    什麼」一致的來源。查資料庫可能和檔案不一致（例如某次 dump 失敗）。
+    """
+    board_dates = {}
+    for ym in months("boards"):
+        try:
+            with open(_p(os.path.join("boards", ym + ".json")),
+                      encoding="utf-8") as f:
+                board_dates[ym] = sorted(json.load(f).get("days") or {})
+        except Exception:
+            # 讀不到就當那個月沒有日期可選，不要讓整個索引寫不出來
+            board_dates[ym] = []
     return write(_p("index.json"), {
         "prices": months("prices"),
         "boards": months("boards"),
+        "board_dates": board_dates,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     })

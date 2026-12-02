@@ -187,6 +187,9 @@
       html += '<button data-tab="board" data-board="' + b + '">'
             + esc(zh[b] || b) + '</button>';
     });
+    /* ★ 放在七張榜之後 —— 它是「那七張榜的過去」，
+       不是另一個面向的資料。 */
+    html += '<button data-tab="hist">歷史排名</button>';
     html += '<button data-tab="fund">基本面</button>';
     html += '<button data-tab="tech">技術面</button>';
     html += '<button data-tab="analysis">分析與選股</button>';
@@ -220,11 +223,13 @@
   function show(v) {
     S.view = v;
     $('#board-view').hidden = v !== 'board';
+    $('#hist-view').hidden = v !== 'hist';
     $('#analysis-view').hidden = v !== 'analysis';
     $('#fund-view').hidden = v !== 'fund';
     $('#tech-view').hidden = v !== 'tech';
     $('#about-view').hidden = v !== 'about';
     if (v === 'board') renderBoard();
+    if (v === 'hist') openHist();
     if (v === 'analysis') renderAnalysis();
     if (v === 'fund') openFund();
     if (v === 'tech') openTech();
@@ -351,6 +356,204 @@
       });
 
     renderLegend();
+  }
+
+  /* ---------------- 歷史排名 ---------------- */
+
+  /* 顯示筆數。★ 上限就是 300 —— 月檔只存到前 300 名
+     （dump_month_boards 的 store_n），不是畫面上的限制而是資料的限制。
+     所以這裡不能用兩頁共用的 ROW_NS（它有 500 / 800 / 全部）。 */
+  var HIST_NS = [50, 100, 200, 300];
+
+  function openHist() {
+    if (S.idx) { renderHist(); return; }
+    $('#hist-body').innerHTML = '<div class="card"><p class="muted">'
+      + '載入月份索引…</p></div>';
+    get('data/index.json').then(function (o) {
+      S.idx = o;
+      renderHist();
+    }).catch(function (e) {
+      $('#hist-body').innerHTML = '<div class="card"><h2>歷史排名</h2>'
+        + '<p class="muted">索引載入失敗：' + esc(e.message) + '</p></div>';
+    });
+  }
+
+  /* 所有有榜單的交易日，新 -> 舊。
+     ★ 來自 index.json 的 board_dates（358 bytes），不是月檔 ——
+     為了填一個下拉選單而載 1.7 MB 是本末倒置。 */
+  function histDates() {
+    var bd = (S.idx && S.idx.board_dates) || {};
+    var out = [];
+    Object.keys(bd).forEach(function (ym) {
+      (bd[ym] || []).forEach(function (d) { out.push(d); });
+    });
+    return out.sort().reverse();
+  }
+
+  /* 月檔延後載入並快取。同一個月切不同日期只會載一次。 */
+  function loadHistMonth(ym, cb) {
+    if (S.monthCache[ym]) { cb(null); return; }
+    get('data/boards/' + ym + '.json').then(function (o) {
+      S.monthCache[ym] = o;
+      cb(null);
+    }).catch(function (e) { cb(e); });
+  }
+
+  var HIST_MKT = [['all', '全市場'], ['twse', '上市'], ['tpex', '上櫃']];
+
+  function histMktZh(m) {
+    var hit = HIST_MKT.filter(function (x) { return x[0] === m; });
+    return hit.length ? hit[0][1] : m;
+  }
+
+  function histSelect(id, opts, cur) {
+    return '<select id="' + id + '">' + opts.map(function (o) {
+      return '<option value="' + esc(o[0]) + '"'
+        + (o[0] === cur ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+    }).join('') + '</select>';
+  }
+
+  function renderHist() {
+    var dates = histDates();
+    if (!dates.length) {
+      $('#hist-body').innerHTML = '<div class="card"><h2>歷史排名</h2>'
+        + '<p class="muted">還沒有任何歷史月檔。</p></div>';
+      return;
+    }
+    /* 選過的日期若已經不在清單裡（例如月檔被重建），退回最新那天。 */
+    var d = (S.date && dates.indexOf(S.date) >= 0) ? S.date : dates[0];
+    S.date = d;
+    var ym = d.slice(0, 7);
+    var mkt = S.histMkt || 'all';
+    var board = S.histBoard || (S.meta.boards || ['volume'])[0];
+    var n = S.histN || 100;
+    var zh = (S.meta && S.meta.board_zh) || {};
+
+    var html = '<div class="card"><h2>歷史排名</h2>'
+      + '<p class="muted">本站從 ' + esc(dates[dates.length - 1])
+      + ' 起累積的每日榜單，目前 ' + dates.length + ' 個交易日。'
+      + '資料與榜單頁同源（官方開放資料），可以公開散布。</p>'
+      + '<p class="muted">★ <b>這一頁只有「排名」與「指標值」兩個數字。</b>'
+      + '「連續在榜」「排名變化」「新進榜」只有最新那天有 —— 它們要靠'
+      + '前一個交易日的快照才算得出來，歷史月檔只存代號、排名、指標值'
+      + '三欄。</p>'
+      + '<p class="muted">★ <b>刻意不顯示收盤價。</b>'
+      + '站上夾帶的收盤價是<b>最新那天</b>的，貼到過去某一天會完全是錯的，'
+      + '而且看起來完全正常。要顯示那天的真實收盤價得另外載該月的價量檔'
+      + '（約 3.5 MB），不值得為一欄付這個代價。</p>'
+      + '<p class="muted">★ 每張榜只存到<b>前 300 名</b>，所以那天排第 301 名'
+      + '之後的股票不會出現在這裡。</p>'
+      + '</div>';
+
+    html += '<div class="card"><div class="toolbar">'
+      + '<label>日期　' + histSelect('hist-date',
+          dates.map(function (x) { return [x, x]; }), d) + '</label>'
+      + '<label>　市場　' + histSelect('hist-mkt',
+          /* ★ 標籤寫死在 HIST_MKT，和 index.html 的 #mkt-sel 一致。
+             market_zh 不在 meta.json 裡（它在延後載入的 markets.json），
+             為了三個字去載那個檔不值得。 */
+          HIST_MKT, mkt) + '</label>'
+      + '<label>　榜別　' + histSelect('hist-board',
+          (S.meta.boards || []).map(function (b) {
+            return [b, zh[b] || b];
+          }), board) + '</label>'
+      + '<label>　顯示前　' + histSelect('hist-n',
+          HIST_NS.map(function (v) { return [String(v), v + ' 名']; }),
+          String(n)) + '</label>'
+      + '</div><div id="hist-box"></div></div>';
+    $('#hist-body').innerHTML = html;
+
+    $('#hist-date').addEventListener('change', function () {
+      S.date = this.value; renderHist();
+    });
+    $('#hist-mkt').addEventListener('change', function () {
+      S.histMkt = this.value; renderHist();
+    });
+    $('#hist-board').addEventListener('change', function () {
+      S.histBoard = this.value; renderHist();
+    });
+    $('#hist-n').addEventListener('change', function () {
+      S.histN = parseInt(this.value, 10) || 100; renderHist();
+    });
+
+    /* 月檔沒載過就先顯示進度 —— 1.7 MB 在慢一點的連線上會有感。 */
+    if (!S.monthCache[ym]) {
+      $('#hist-box').innerHTML = '<p class="muted">載入 ' + esc(ym)
+        + ' 的月檔…（第一次比較久，同一個月之後就不用再載）</p>';
+    }
+    loadHistMonth(ym, function (err) {
+      /* 使用者可能在載入期間又換了日期 —— 那就讓新的那次負責畫。 */
+      if (S.date !== d) { return; }
+      var box = $('#hist-box');
+      if (!box) { return; }
+      if (err) {
+        box.innerHTML = '<p class="muted">' + esc(ym)
+          + ' 的月檔載入失敗：' + esc(err.message) + '</p>';
+        return;
+      }
+      box.innerHTML = histTable(ym, d, mkt, board, n);
+    });
+  }
+
+  function histTable(ym, d, mkt, board, n) {
+    var mo = S.monthCache[ym] || {};
+    var day = (mo.days || {})[d] || {};
+    var rows = ((day[mkt] || {})[board] || []).slice(0, n);
+    var nm = names();
+    var unit = metricUnit(board);
+    var zh = (S.meta && S.meta.board_zh) || {};
+
+    if (!rows.length) {
+      /* ★★ 空表格對使用者沒有幫助，要說清楚為什麼空 ★★
+         17 天 × 3 市場 × 7 榜 = 357 個組合裡有 91 個是空的，
+         而且原因有三種完全不同的。寫「沒有資料」等於什麼都沒說。 */
+      var why;
+      if ((board === 'chip_buy' || board === 'chip_sell')
+          && mkt === 'twse') {
+        /* 官方只開放上櫃的三大法人買賣超（上市那份是對外販售的）。
+           ★ 注意「全市場」**有**資料 —— 它就是上櫃那些，
+           所以不能說「全市場與上市都沒有」。 */
+        why = '官方只開放<b>上櫃</b>的三大法人買賣超（上市那份沒有開放），'
+            + '所以「上市」這個範圍不會有這張榜。'
+            + '切到「全市場」或「上櫃」看得到。';
+      } else if ((board === 'change_up' || board === 'change_down')
+                 && d <= '2026-11-19') {
+        /* ★ 這個日期是歷史事實，不是設定值：官方漲跌價差（chg）是
+           2026-11-20 上市改走開放資料平臺之後才開始存的欄位。
+           實測覆蓋率：11-18 之前 0/1,987，11-19 是 876/1,986（44%），
+           11-20 起 1,974/1,986（99%）。ranking.py 的門檻是 80%，
+           所以 11-19 也不出榜 —— 只有半個市場的漲幅榜會誤導人。 */
+        why = '漲跌幅要用官方的<b>漲跌價差</b>算，而那個欄位是 2026-11-20'
+            + '（上市改走開放資料平臺）之後才開始存的。'
+            + '在那之前的日子算不出來，而 11-19 只有 44% 的股票有'
+            + '（低於 80% 門檻就不出榜 —— 只有半個市場的漲幅榜會誤導人）。';
+      } else if (board === 'swing'
+                 && d === (S.meta && S.meta.first_date)) {
+        why = '振幅要用「前一交易日收盤價」當分母，'
+            + '所以本站累積的第一天沒有東西可以比。';
+      } else {
+        why = '那天沒有股票符合這張榜的條件（例如成交金額門檻）。';
+      }
+      return '<p class="muted">' + esc(d) + ' 的「'
+        + esc(zh[board] || board) + '」（' + esc(histMktZh(mkt))
+        + '）沒有資料 —— ' + why + '</p>';
+    }
+
+    var html = '<p class="muted">' + esc(d) + '　'
+      + esc(zh[board] || board) + '　實際 ' + rows.length + ' 筆'
+      + (rows.length < n ? '（當天符合條件的就這麼多）' : '')
+      + '</p><div class="tablewrap"><table><thead><tr>'
+      + '<th class="nosort">排名</th><th class="nosort">代號</th>'
+      + '<th class="nosort">名稱</th>'
+      + '<th class="nosort">' + esc(metricLabel(board)) + '</th>'
+      + '</tr></thead><tbody>';
+    rows.forEach(function (r) {
+      html += '<tr><td class="num">' + r[1] + '</td>'
+        + '<td class="code">' + esc(r[0]) + '</td>'
+        + '<td>' + esc(nm[r[0]] || '') + '</td>'
+        + '<td class="num">' + money(r[2], unit) + '</td></tr>';
+    });
+    return html + '</tbody></table></div>';
   }
 
   /* ---------------- 分析結果 ---------------- */
