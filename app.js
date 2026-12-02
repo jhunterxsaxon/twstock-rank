@@ -437,10 +437,10 @@
       + '「連續在榜」「排名變化」「新進榜」只有最新那天有 —— 它們要靠'
       + '前一個交易日的快照才算得出來，歷史月檔只存代號、排名、指標值'
       + '三欄。</p>'
-      + '<p class="muted">★ <b>刻意不顯示收盤價。</b>'
-      + '站上夾帶的收盤價是<b>最新那天</b>的，貼到過去某一天會完全是錯的，'
-      + '而且看起來完全正常。要顯示那天的真實收盤價得另外載該月的價量檔'
-      + '（約 3.5 MB），不值得為一欄付這個代價。</p>'
+      + '<p class="muted">★ <b>收盤價是「那一天」的官方收盤價</b>，'
+      + '不是現在的價格，也不是還原股價。'
+      + '例如 2409 在 2026-11-09 收 28.2，到 12-01 是 26.45 —— '
+      + '這一頁顯示的是前者。</p>'
       + '<p class="muted">★ 每張榜只存到<b>前 300 名</b>，所以那天排第 301 名'
       + '之後的股票不會出現在這裡。</p>'
       + '</div>';
@@ -539,18 +539,33 @@
         + '）沒有資料 —— ' + why + '</p>';
     }
 
+    /* ★★ 收盤價一定要從月檔的 close 區塊拿，不能用 closeMap() ★★
+       closeMap() 來自 latest.json，是**最新那天**的價格。
+       2409 在 2026-11-09 收 28.2、12-01 收 26.45 —— 用 closeMap()
+       會在 11-09 的榜上印出 26.45，而且看起來完全正常。
+
+       ★ 月檔沒有 close 區塊的情況要處理：那是舊版 dump 出來的檔案
+         （歷史月份只有 --rebuild 才會重新 dump）。這時候整欄省掉並
+         說明一句，而不是每一列都印「—」—— 後者看起來像壞了。 */
+    var px = (mo.close || {})[d];
+    var hasPx = !!px;
+
     var html = '<p class="muted">' + esc(d) + '　'
       + esc(zh[board] || board) + '　實際 ' + rows.length + ' 筆'
       + (rows.length < n ? '（當天符合條件的就這麼多）' : '')
+      + (hasPx ? '' : '　（這個月的檔案還沒有收盤價，'
+          + '下次重算歷史時就會有）')
       + '</p><div class="tablewrap"><table><thead><tr>'
       + '<th class="nosort">排名</th><th class="nosort">代號</th>'
       + '<th class="nosort">名稱</th>'
+      + (hasPx ? '<th class="nosort">收盤價</th>' : '')
       + '<th class="nosort">' + esc(metricLabel(board)) + '</th>'
       + '</tr></thead><tbody>';
     rows.forEach(function (r) {
       html += '<tr><td class="num">' + r[1] + '</td>'
         + '<td class="code">' + esc(r[0]) + '</td>'
         + '<td>' + esc(nm[r[0]] || '') + '</td>'
+        + (hasPx ? '<td class="num">' + fnum(px[r[0]]) + '</td>' : '')
         + '<td class="num">' + money(r[2], unit) + '</td></tr>';
     });
     return html + '</tbody></table></div>';

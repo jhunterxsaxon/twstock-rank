@@ -245,11 +245,12 @@ def dump_month_boards(conn, ym):
     """
     from core import ranking
     obj = {"ym": ym, "fields": BOARD_FIELDS, "store_n": ranking.STORE_N,
-           "markets": list(ranking.MARKETS), "days": {}}
+           "markets": list(ranking.MARKETS), "days": {}, "close": {}}
     for date, in conn.execute(
             "SELECT DISTINCT date FROM rank_daily WHERE date LIKE ? "
             "ORDER BY date", (ym + "%",)):
         day = {}
+        ids = set()
         for mk in ranking.MARKETS:
             per = {}
             for board in ranking.BOARDS:
@@ -259,10 +260,32 @@ def dump_month_boards(conn, ym):
                     (date, board, mk))]
                 if rows:
                     per[board] = rows
+                    ids.update(r[0] for r in rows)
             if per:
                 day[mk] = per
         if day:
             obj["days"][date] = day
+            # ★★ close 放在**最上層**，不是放進 day ★★
+            # load_into_db() 讀榜單時是 `for mk, boards in day.items()`，
+            # 放進 day 會讓 close 被當成第四個「市場」，然後把
+            # {股號: 價格} 當成 {榜別: 列表} 往 rank_daily 塞垃圾 ——
+            # 而且不會報錯。放在最上層就只會被安靜忽略。
+            #
+            # ★ 只存那天有上榜的股票（去重後約 1,100 檔/天，而榜單
+            #   總列數是 4,000 多 —— 同一股會同時在好幾張榜上）。
+            #   2026-11 實測：+213 KB，而改去載價量月檔是 +3,528 KB。
+            #
+            # ★ 這是**派生資料**，來源是 price_daily（prices/YYYY-MM.json）。
+            #   純粹為了讓網頁少載 3.5 MB，load_into_db 不會讀回去。
+            px = {}
+            for sid, c in conn.execute(
+                    "SELECT stock_id, close FROM price_daily WHERE date=?",
+                    (date,)):
+                if c is not None:
+                    px[sid] = c
+            got = {sid: px[sid] for sid in sorted(ids) if sid in px}
+            if got:
+                obj["close"][date] = got
     return save_month("boards", ym, obj)
 
 
