@@ -221,6 +221,59 @@ def _parse_price_csv(text):
     return date, out
 
 
+EP_ATTENTION = ("https://www.tpex.org.tw/www/zh-tw/bulletin/"
+                "attention?response=data")
+
+_ATTN_MAP = {"公告日期": "date", "證券代號": "stock_id", "證券名稱": "name",
+             "注意交易資訊": "reason", "收盤價": "close", "本益比": "per"}
+
+
+def _roc_dash(v):
+    """'1151201' -> '2026-12-01'。公告日期是民國年的七位數字串。"""
+    v = str(v).strip()
+    if len(v) != 7 or not v.isdigit():
+        raise netio.FetchError(f"公告日期格式不對：{v!r}")
+    return f"{int(v[:3]) + 1911}-{v[3:5]}-{v[5:]}"
+
+
+def _num(v):
+    """'150.00' -> 150.0；'N/A'、''、'--' -> None。"""
+    v = str(v).strip().replace(",", "")
+    if not v or v.upper() in ("N/A", "--", "-"):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def fetch_attention():
+    """上櫃公布注意股票（政府資料開放平臺資料集 11395）。
+
+    回傳 [(date, stock_id, name, reason, close, per), ...]
+
+    ★ 只給當日，日期參數被忽略（實測帶 &d=115/11/28 回的還是當日）。
+    ★ 名單含特別股／可轉債（5 位數代號），這裡**不過濾** ——
+      那是官方名單的事實，要不要比對留給上層決定。
+    """
+    text = netio.get_text(EP_ATTENTION, limiter=_limiter, timeout=90)
+    rd = csv.DictReader(_io.StringIO(text))
+    cols = rd.fieldnames or []
+    miss = [k for k in _ATTN_MAP if k not in cols]
+    if miss:
+        raise netio.FetchError(f"上櫃注意股票缺欄位 {miss}；實際欄位 {cols}")
+    out = []
+    for r in rd:
+        sid = (r.get("證券代號") or "").strip()
+        if not sid:
+            continue
+        out.append((_roc_dash(r["公告日期"]), sid,
+                    (r.get("證券名稱") or "").strip(),
+                    (r.get("注意交易資訊") or "").strip(),
+                    _num(r.get("收盤價")), _num(r.get("本益比"))))
+    return out
+
+
 def fetch_price_by_date(day):
     """指定日期的上櫃全市場行情。回傳 (date, rows)，rows 同 fetch_price()。
 

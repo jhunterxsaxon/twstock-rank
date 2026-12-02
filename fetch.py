@@ -322,6 +322,7 @@ def backfill_prices(conn, only=None):
     log("算技術指標…")      # 價量變了，指標跟著變
     ws.dump_technical(conn, progress=log)
     ws.dump_meta(conn, rank_date, notes=[], missing=missing_days(conn, rank_date))
+    ws.dump_watchlist(conn)
     ws.history_index()
     log(f"完成。補了 {len(fixed)} 天：{'、'.join(fixed)}"
         + (f"；{len(unfixable)} 天缺上市補不回來：{'、'.join(unfixable)}"
@@ -700,6 +701,7 @@ def main(argv=None):
             ("融資融券", lambda: _margins(conn, d1, allow)),
             ("上櫃三大法人", lambda: _chips(conn, allow)),
             ("本益比（兩市）", lambda: _valuations(conn, allow)),
+            ("官方注意股票名單", lambda: _attention(conn, d1)),
             ("EPS 與財報", lambda: _eps(conn, allow)),
             ("月營收", lambda: _revenue(conn, allow)),
             ("除權息", lambda: _dividends(conn, allow)),
@@ -783,6 +785,7 @@ def main(argv=None):
             f"官方 API 不支援查詢過去的日期，這些日子補不回來")
     ws.dump_meta(conn, rank_date, scheduled=a.scheduled, notes=notes,
                  missing=miss)
+    ws.dump_watchlist(conn)
     ws.history_index()
 
     total = 0
@@ -838,6 +841,41 @@ def _chips(conn, allow):
     rows = [r for r in rows if r[0] in allow]
     db.upsert_chip(conn, rows)
     return f"{len(rows)} 筆（官方只有上櫃，上市的要靠本機）"
+
+
+def _attention(conn, day):
+    """官方「注意股票」名單。**兩份語義不同，kind 分開存。**
+
+    ★★ 為什麼非得每天抓 ★★
+    兩份都只給當日，日期參數被忽略（實測 11395 帶 &d=115/11/28 回的
+    還是當日）。和榜單同一個教訓 —— 不累積就永遠補不回來。
+
+    ★ 不過白名單：官方名單含特別股／可轉債（5 位數代號）。
+      那是官方名單的事實，要存；要不要比對留給顯示層。
+
+    ★ 上櫃那份失敗不該讓上市那份也不抓，所以分開 try。
+    """
+    out = []
+    try:
+        rows = tpex.fetch_attention()
+        db.upsert_attention(conn, [
+            (r[0], "tpex_attention", r[1], r[2], r[3], r[4], r[5])
+            for r in rows])
+        ds = sorted({r[0] for r in rows})
+        out.append(f"上櫃注意 {len(rows)} 筆（公告日 {'、'.join(ds) or '—'}）")
+    except Exception as e:
+        out.append(f"上櫃注意失敗：{e}")
+    try:
+        rows = twse.fetch_note_repeat()
+        # ★ 這份沒有公告日期欄位，用我們抓到的交易日當 date。
+        #   不要用「今天」—— 跑在凌晨的那次會把日期記到隔天。
+        db.upsert_attention(conn, [
+            (day, "twse_note_repeat", r[0], r[1], r[2], None, None)
+            for r in rows])
+        out.append(f"上市注意累計 {len(rows)} 筆（只含累犯，不是完整名單）")
+    except Exception as e:
+        out.append(f"上市注意累計失敗：{e}")
+    return "；".join(out)
 
 
 def _valuations(conn, allow):

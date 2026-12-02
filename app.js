@@ -190,6 +190,7 @@
     /* ★ 放在七張榜之後 —— 它是「那七張榜的過去」，
        不是另一個面向的資料。 */
     html += '<button data-tab="hist">歷史排名</button>';
+    html += '<button data-tab="watch">觀察名單</button>';
     html += '<button data-tab="fund">基本面</button>';
     html += '<button data-tab="tech">技術面</button>';
     html += '<button data-tab="analysis">分析與選股</button>';
@@ -224,12 +225,14 @@
     S.view = v;
     $('#board-view').hidden = v !== 'board';
     $('#hist-view').hidden = v !== 'hist';
+    $('#watch-view').hidden = v !== 'watch';
     $('#analysis-view').hidden = v !== 'analysis';
     $('#fund-view').hidden = v !== 'fund';
     $('#tech-view').hidden = v !== 'tech';
     $('#about-view').hidden = v !== 'about';
     if (v === 'board') renderBoard();
     if (v === 'hist') openHist();
+    if (v === 'watch') openWatch();
     if (v === 'analysis') renderAnalysis();
     if (v === 'fund') openFund();
     if (v === 'tech') openTech();
@@ -356,6 +359,149 @@
       });
 
     renderLegend();
+  }
+
+  /* ---------------- 觀察名單 ---------------- */
+
+  /* ★★ 這一頁不是選股清單 ★★
+     2026-12-02 實測：爆量後 5 日超額報酬中位 -1.04%、59% 跑輸大盤
+     （10~30x 那組 -2.04%、65% 跑輸）。方向是**負**的。
+     它的用途是「值得看一眼」，而且名單自己帶官方對照組。
+
+     ★ 主排序用「最近六個營業日累積漲跌幅」，因為那是官方注意股票
+       最常用的判準（上櫃 14 檔裡 9 檔是第一款），不是我們發明的。 */
+  var WATCH_NS = [10, 20, 30, 50, 'all'];
+
+  var FLAG_ZH = {
+    tpex_attention: '上櫃注意',
+    twse_note_repeat: '上市累犯'
+  };
+
+  function flagHtml(flag, reason) {
+    if (!flag) { return ''; }
+    var zh = flag.split('+').map(function (k) {
+      return FLAG_ZH[k] || k;
+    }).join('／');
+    /* 理由原文放進 title —— 官方寫的款次說明是最有資訊量的部分，
+       但它很長（3441 那檔 237 字），直接攤在表格裡會擠爆版面。 */
+    return '<b class="new"' + (reason ? ' title="' + esc(reason) + '"' : '')
+      + '>' + esc(zh) + (reason ? ' ⓘ' : '') + '</b>';
+  }
+
+  function openWatch() {
+    if (S.watch) { renderWatch(); return; }
+    $('#watch-body').innerHTML = '<div class="card"><p class="muted">'
+      + '載入觀察名單…</p></div>';
+    get('data/watchlist.json').then(function (o) {
+      S.watch = o;
+      renderWatch();
+    }).catch(function (e) {
+      $('#watch-body').innerHTML = '<div class="card"><h2>觀察名單</h2>'
+        + '<p class="muted">載入失敗：' + esc(e.message) + '</p></div>';
+    });
+  }
+
+  function renderWatch() {
+    var o = S.watch, nm = names();
+    var F = {};
+    (o.fields || []).forEach(function (f, i) { F[f] = i; });
+    var all = o.rows || [];
+    if (!all.length) {
+      $('#watch-body').innerHTML = '<div class="card"><h2>觀察名單</h2>'
+        + '<p class="muted">' + esc(o.note || '還沒有資料') + '</p></div>';
+      return;
+    }
+    var nSel = S.watchN === undefined ? 20 : S.watchN;
+    var shown = all.slice(0, nSel === 'all' ? all.length : nSel);
+
+    /* ★★ 精確率現場算，不寫死 ★★
+       寫死「前 20 檔命中 7 檔」三天後就是過期的謊。
+       用頁面手上的官方旗標算 —— 名單變好變壞都會自己顯示。 */
+    var flagged = all.filter(function (r) { return r[F.flag]; }).length;
+    var hit = shown.filter(function (r) { return r[F.flag]; }).length;
+
+    var html = '<div class="card"><h2>觀察名單</h2>'
+      + '<p class="muted">主排序是<b>最近六個營業日累積漲跌幅</b> —— '
+      + '官方公布注意股票最常用的那個判準（第一款）。'
+      + '資料與榜單同源（官方開放資料），可以公開散布。</p>'
+
+      + '<p class="muted">★★ <b>這不是選股清單，方向其實是負的。</b>'
+      + '本站 2026-12-02 用自己累積的資料實測：爆量之後 5 個交易日的'
+      + '<b>超額報酬中位數是 −1.04%</b>，59% 跑輸大盤（放大 10~30 倍那組'
+      + '是 −2.04%、65% 跑輸）。所以這一頁的用途是「值得看一眼」，'
+      + '不是「可以買」。</p>'
+
+      + '<dl class="kv">'
+      + '<dt>資料日期</dt><dd>' + esc(o.date || '—') + '</dd>'
+      + '<dt>累積天數</dt><dd>' + (o.days || 0) + ' 個交易日</dd>'
+      + '<dt>官方當日名單</dt><dd>'
+      + '上櫃注意 ' + ((o.official || {}).tpex_attention || 0) + ' 檔　'
+      + '上市累犯 ' + ((o.official || {}).twse_note_repeat || 0) + ' 檔'
+      + '</dd>'
+      + '<dt>目前顯示的 ' + shown.length + ' 檔裡</dt><dd><b>' + hit
+      + ' 檔</b>是官方當日名單上的（'
+      + (shown.length ? (hit / shown.length * 100).toFixed(1) : '0') + '%）'
+      + '；名單內共 ' + flagged + ' 檔被官方標到</dd>'
+      + '</dl>'
+
+      + '<p class="muted">★ <b>「上市累犯」和「上櫃注意」不是同一件事。</b>'
+      + '上櫃那份是<b>完整的每日注意名單</b>，還附官方理由原文；'
+      + '上市那份只有<b>累計次數異常</b>（例如「連續二次」）—— '
+      + '上市被標一次不會出現在這裡，因為完整的注意／處置清單'
+      + '被證交所放在 Data E-Shop <b>販售</b>，不是開放資料。'
+      + '所以不要拿兩邊的檔數互相比較。</p>'
+
+      + '<p class="muted">★ 官方名單<b>只給當日</b>（日期參數被忽略），'
+      + '所以本站從 2026-12-02 起一天一天累積，補不回來。'
+      + '累積幾週之後才有足夠樣本回答「我們的名單能不能領先官方」。</p>'
+
+      + '<p class="muted">★ <b>同業股價淨值比倍數</b>是官方第六款用的指標'
+      + '（本益比與淨值比顯著高於同業），這裡只<b>顯示</b>不拿來篩選 —— '
+      + '併進篩選條件會讓名單從 20 檔變 70 檔、命中率掉到三分之一，'
+      + '只多抓到 1 檔。</p>'
+      + '</div>';
+
+    html += '<div class="card"><div class="toolbar">'
+      + '<label>顯示　<select id="watch-n">'
+      + WATCH_NS.map(function (v) {
+          return '<option value="' + v + '"'
+            + (v === nSel ? ' selected' : '') + '>'
+            + (v === 'all' ? '全部' : v + ' 檔') + '</option>';
+        }).join('')
+      + '</select></label>'
+      + '<span class="muted">　名單共 ' + all.length + ' 檔'
+      + '（前 ' + (o.n || 60) + ' 名，加上官方標到但沒進前 '
+      + (o.n || 60) + ' 的）</span></div>';
+
+    html += '<div class="tablewrap"><table><thead><tr>'
+      + '<th class="nosort">#</th><th class="nosort">代號</th>'
+      + '<th class="nosort">名稱</th><th class="nosort">市場</th>'
+      + '<th class="nosort">收盤價</th><th class="nosort">六日漲跌幅</th>'
+      + '<th class="nosort">爆量倍數</th><th class="nosort">同業PBR倍數</th>'
+      + '<th class="nosort">本益比</th><th class="nosort">官方</th>'
+      + '</tr></thead><tbody>';
+    shown.forEach(function (r, i) {
+      html += '<tr><td class="num">' + (i + 1) + '</td>'
+        + '<td class="code">' + esc(r[F.stock_id]) + '</td>'
+        + '<td>' + esc(nm[r[F.stock_id]] || r[F.name] || '') + '</td>'
+        + '<td>' + (r[F.market] === 'twse' ? '上市' : '上櫃') + '</td>'
+        + '<td class="num">' + fnum(r[F.close]) + '</td>'
+        + pct(r[F.chg6])
+        + '<td class="num">' + (r[F.ratio] ? fnum(r[F.ratio]) + 'x' : '—')
+        + '</td>'
+        + '<td class="num">' + (r[F.pbr_x] ? fnum(r[F.pbr_x]) + 'x' : '—')
+        + '</td>'
+        + '<td class="num">' + fnum(r[F.per]) + '</td>'
+        + '<td>' + flagHtml(r[F.flag], r[F.reason]) + '</td></tr>';
+    });
+    html += '</tbody></table></div></div>';
+    $('#watch-body').innerHTML = html;
+
+    $('#watch-n').addEventListener('change', function () {
+      S.watchN = this.value === 'all' ? 'all'
+        : (parseInt(this.value, 10) || 20);
+      renderWatch();
+    });
   }
 
   /* ---------------- 歷史排名 ---------------- */

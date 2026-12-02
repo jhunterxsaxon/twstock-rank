@@ -372,6 +372,41 @@ def _parse_per_csv(text):
     return date, out
 
 
+EP_NOTE_REPEAT = ("https://www.twse.com.tw/announcement/"
+                  "notetrans?response=open_data")
+
+_NOTE_MAP = {"證券代號": "stock_id", "證券名稱": "name"}
+
+
+def fetch_note_repeat():
+    """上市「注意累計次數可能達處置標準」（資料集 33999）。
+
+    回傳 [(stock_id, name, reason), ...]
+
+    ★★ 這**不是**完整的上市注意名單 ★★
+    它只列「累計次數異常」的那些（例：「115年11月30日至12月1日連續二次」）。
+    上市被標一次不會出現在這裡 —— 完整的注意／處置清單被證交所放在
+    Data E-Shop **販售**（和上市三大法人一樣的情形）。
+
+    ★ 沒有公告日期欄位，所以日期由呼叫端用抓取日補上。
+    """
+    text = netio.get_text(EP_NOTE_REPEAT, limiter=_limiter, timeout=90)
+    rd = csv.DictReader(_io.StringIO(text))
+    cols = rd.fieldnames or []
+    miss = [k for k in _NOTE_MAP if k not in cols]
+    if miss:
+        raise netio.FetchError(f"上市注意累計缺欄位 {miss}；實際欄位 {cols}")
+    why = [c for c in cols if "注意交易資訊" in c or "情形" in c]
+    out = []
+    for r in rd:
+        sid = (r.get("證券代號") or "").strip()
+        if not sid:
+            continue
+        out.append((sid, (r.get("證券名稱") or "").strip(),
+                    (r.get(why[0]) if why else "").strip()))
+    return out
+
+
 def fetch_valuation_openapi():
     """openapi 的 BWIBBU_ALL（**只有最新一天**，不吃 date）。留作備援。
 

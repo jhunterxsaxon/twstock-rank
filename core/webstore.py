@@ -57,6 +57,8 @@ PRICE_FIELDS = ["stock_id", "open", "high", "low", "close",
 MARGIN_FIELDS = ["stock_id", "mp_balance", "mp_prev", "ss_balance", "ss_prev"]
 CHIP_FIELDS = ["stock_id", "foreign_net", "trust_net", "dealer_net", "total_net"]
 VAL_FIELDS = ["stock_id", "per", "pbr", "yield_pct"]
+#: 注意名單的欄位。kind 在最前面 —— 兩份語義不同，不能混著讀
+ATTN_FIELDS = ["kind", "stock_id", "name", "reason", "close", "per"]
 BOARD_FIELDS = ["stock_id", "rank", "metric"]
 
 SOURCE_CREDIT = [
@@ -152,6 +154,11 @@ def load_into_db(conn, limit_months=None):
         for date, rows in (obj.get("valuation") or {}).items():
             db.upsert_valuation(conn, [
                 (r[0], date, r[1], r[2], r[3], "web") for r in rows])
+        # ★ 注意名單讀回來。沒有這段，累積就等於沒做 ——
+        #   :memory: 的資料庫每次都從 JSON 重建。
+        for date, rows in (obj.get("attention") or {}).items():
+            db.upsert_attention(conn, [
+                (date, r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows])
 
     for ym in months("boards"):
         obj = load_month("boards", ym)
@@ -201,7 +208,9 @@ def dump_month_prices(conn, ym):
     obj = {"ym": ym,
            "price_fields": PRICE_FIELDS, "margin_fields": MARGIN_FIELDS,
            "chip_fields": CHIP_FIELDS, "valuation_fields": VAL_FIELDS,
-           "days": {}, "margin": {}, "chip": {}, "valuation": {}}
+           "attention_fields": ATTN_FIELDS,
+           "days": {}, "margin": {}, "chip": {}, "valuation": {},
+           "attention": {}}
     for date, in conn.execute(
             "SELECT DISTINCT date FROM price_daily WHERE date LIKE ? "
             "ORDER BY date", (ym + "%",)):
@@ -224,6 +233,13 @@ def dump_month_prices(conn, ym):
             "WHERE date=? ORDER BY stock_id", (date,))]
         if v:
             obj["valuation"][date] = v
+        # ★ 注意名單跟著月檔走（和 margin/chip/valuation 一樣）——
+        #   這個 repo 的 SQLite 是 :memory:，沒寫進 JSON 的下次就不存在。
+        a = [[r[0], r[1], r[2], r[3], r[4], r[5]] for r in conn.execute(
+            "SELECT kind,stock_id,name,reason,close,per FROM attention_daily "
+            "WHERE date=? ORDER BY kind, stock_id", (date,))]
+        if a:
+            obj["attention"][date] = a
     return save_month("prices", ym, obj)
 
 
@@ -563,6 +579,120 @@ def dump_glossary():
     return write(_p("glossary.json"),
                  {k: {"label": v["label"], "short": v["short"],
                       "full": v["full"]} for k, v in gl.G.items()})
+
+
+#: 觀察名單的欄位
+WATCH_FIELDS = ["stock_id", "name", "market", "close", "chg6", "ratio",
+                "pbr", "pbr_x", "per", "flag", "reason"]
+
+#: 名單長度。實測精確率在前 20 檔最高（20%），50 檔之後召回就不再上升。
+WATCH_N = 60
+
+
+def dump_watchlist(conn):
+    """觀察名單。主排序是「最近六個營業日累積漲跌幅」。
+
+    ★ 為什麼用這個指標而不是自己發明一個
+    它是官方注意股票最常用的判準（上櫃 14 檔裡 9 檔是第一款），
+    所以先天比我們拼湊的條件可信，而且現在就算得出來。
+
+    ★ 為什麼不是選股清單
+    2026-12-02 實測：爆量後 5 日超額報酬中位 -1.04%、59% 跑輸大盤。
+    方向是負的。這一頁的用途是「值得看一眼」，不是「可以買」。
+
+    ★ 同業 PBR 倍數只當輔助欄，不拿來篩選 ——
+    併進篩選會讓名單 20 -> 70 檔、精確率 20% -> 7.1%，只多抓 1 檔。
+    """
+    import statistics as _st
+
+    dates = [r[0] for r in conn.execute(
+        "SELECT DISTINCT date FROM price_daily ORDER BY date")]
+    if len(dates) < 6:
+        return write(_p("watchlist.json"), {
+            "generated": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "date": dates[-1] if dates else None, "days": len(dates),
+            "fields": WATCH_FIELDS, "rows": [], "official": {},
+            "note": "累積不足六個交易日，還算不出六日漲跌幅"})
+    last = dates[-1]
+    win = dates[-6:]
+
+    # 收盤與成交金額（只取需要的範圍，不要整表拉進記憶體）
+    close = {}
+    amt = {}
+    for sid, d, c, a in conn.execute(
+            "SELECT stock_id,date,close,amount FROM price_daily"):
+        if c is not None:
+            close.setdefault(sid, {})[d] = c
+        if a:
+            amt.setdefault(sid, {})[d] = a
+
+    mk = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT stock_id, market, industry FROM stock")}
+    val = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT stock_id, per, pbr FROM valuation_daily WHERE date=?",
+        (last,))}
+
+    # 同業 PBR 中位數（至少 5 檔才算 —— 樣本太少的中位數沒有意義）
+    by_ind = {}
+    for sid, (per, pbr) in val.items():
+        if pbr and sid in mk and mk[sid][1]:
+            by_ind.setdefault(mk[sid][1], []).append(pbr)
+    med_ind = {k: _st.median(v) for k, v in by_ind.items() if len(v) >= 5}
+
+    # 官方名單（最新一天）
+    flags = {}
+    reasons = {}
+    official = {}
+    for kind, sid, reason in conn.execute(
+            "SELECT kind, stock_id, reason FROM attention_daily WHERE date=?",
+            (last,)):
+        official[kind] = official.get(kind, 0) + 1
+        flags[sid] = kind if sid not in flags else flags[sid] + "+" + kind
+        if reason:
+            reasons[sid] = reason
+
+    rows = []
+    for sid, cs in close.items():
+        if sid not in mk:
+            continue                      # 只看白名單（官方名單含特別股）
+        have = [d for d in win if d in cs]
+        if len(have) < 6:
+            continue
+        p0, p1 = cs[have[0]], cs[have[-1]]
+        if not p0:
+            continue
+        chg6 = (p1 / p0 - 1) * 100
+        a = amt.get(sid) or {}
+        ratio = None
+        if len(a) >= 10:
+            med = _st.median(sorted(a.values()))
+            if med:
+                ratio = max(a.values()) / med
+        per, pbr = val.get(sid, (None, None))
+        pbr_x = None
+        if pbr and mk[sid][1] in med_ind and med_ind[mk[sid][1]]:
+            pbr_x = pbr / med_ind[mk[sid][1]]
+        rows.append([sid, None, mk[sid][0], round(p1, 2), round(chg6, 2),
+                     round(ratio, 2) if ratio else None,
+                     pbr, round(pbr_x, 2) if pbr_x else None, per,
+                     flags.get(sid, ""), reasons.get(sid, "")])
+
+    rows.sort(key=lambda r: -abs(r[4]))
+    keep = rows[:WATCH_N]
+    kept = {r[0] for r in keep}
+    # ★ 官方標到但沒進前 N 的也要留著 —— 不然頁面永遠看不到自己漏了什麼，
+    #   「我們的名單 vs 官方名單」就失去對照的意義。
+    keep += [r for r in rows if r[9] and r[0] not in kept]
+
+    return write(_p("watchlist.json"), {
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "date": last, "days": len(dates), "n": WATCH_N,
+        "fields": WATCH_FIELDS, "rows": keep, "official": official,
+        "note": ("主排序是最近六個營業日累積漲跌幅 —— 官方注意股票最常用的"
+                 "判準（第一款）。本頁是異常偵測的觀察名單，不是選股清單："
+                 "實測爆量後 5 日超額報酬中位 -1.04%、59% 跑輸大盤。"),
+    })
 
 
 def history_index():

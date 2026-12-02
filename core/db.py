@@ -101,6 +101,31 @@ CREATE TABLE IF NOT EXISTS benchmark_daily (
   PRIMARY KEY (code, date)
 );
 
+-- ============ 官方「注意股票」名單 ============
+-- ★★ 只給當日，日期參數被忽略 —— 不累積就永遠補不回來 ★★
+--
+-- ★ kind 一定要分開，兩份的語義完全不同：
+--   'tpex_attention'    上櫃公布注意股票 = **完整的每日名單**，
+--                       附官方理由原文（含款次）、收盤價、本益比
+--   'twse_note_repeat'  上市「注意累計次數可能達處置標準」= **只有累犯**
+--                       （連續二次／九個營業日已有五次）。
+--                       上市被標一次不會出現在這裡 ——
+--                       完整名單被證交所放在 Data E-Shop 販售。
+--   混成一個欄位會讓人以為上市很少被標，那是錯的。
+--
+-- ★ stock_id 不過白名單：官方名單含特別股／可轉債（5 位數代號），
+--   那是事實的一部分，要存下來；要不要比對留給顯示層決定。
+CREATE TABLE IF NOT EXISTS attention_daily (
+  date     TEXT NOT NULL,   -- 公告日期（上市那份沒有，用抓取日）
+  kind     TEXT NOT NULL,
+  stock_id TEXT NOT NULL,
+  name     TEXT,
+  reason   TEXT,            -- 官方理由原文，不要自己解讀成代碼
+  close    REAL,
+  per      REAL,
+  PRIMARY KEY (date, kind, stock_id)
+);
+
 -- ============ 休市日曆（只用來交叉驗證與顯示） ============
 CREATE TABLE IF NOT EXISTS holiday (
   date TEXT PRIMARY KEY,
@@ -339,6 +364,22 @@ def upsert_chip(conn, rows):
         "foreign_net=excluded.foreign_net, trust_net=excluded.trust_net, "
         "dealer_net=excluded.dealer_net, total_net=excluded.total_net, "
         "src=excluded.src", rows)
+    return len(rows)
+
+
+def upsert_attention(conn, rows):
+    """rows: (date, kind, stock_id, name, reason, close, per)
+
+    ★ 理由存原文。官方的款次說明是一整段文字（有時一檔同時觸發四款），
+    自己拆成代碼會在「官方改寫條文」那天無聲失真。要分析時再 parse。
+    """
+    conn.executemany(
+        "INSERT INTO attention_daily "
+        "(date,kind,stock_id,name,reason,close,per) "
+        "VALUES (?,?,?,?,?,?,?) "
+        "ON CONFLICT(date,kind,stock_id) DO UPDATE SET "
+        "name=excluded.name, reason=excluded.reason, "
+        "close=excluded.close, per=excluded.per", rows)
     return len(rows)
 
 
