@@ -313,30 +313,88 @@ def dump_benchmark(conn):
     return write(_p("benchmark.json"), {"series": out})
 
 
+#: 榜單列的欄位。
+#: ★★ streak / is_new / is_back / move **不在這裡** ★★
+#: 它們隨「顯示前幾名」而變 —— 「連續在前 50 名 5 天」和「連續在前 300 名
+#: 5 天」是兩件不同的事。所以這裡存的是 `streaks`（每個顯示深度一個值），
+#: 由前端挑出使用者選的那個，其餘三個推出來。
+BOARD_ROW_FIELDS = ["stock_id", "rank", "metric", "prev_rank",
+                    "back_mask", "streaks"]
+
+
+def board_payload(conn, board, date, market="all"):
+    """一張榜的快照，**每個顯示深度的連續天數都算好**。
+
+    回傳 (rows, gone)：
+      rows  [stock_id, rank, metric, prev_rank, back_mask, streaks]
+            streaks 只含「深度 >= 本列排名」的那幾個選項，依 TOP_CHOICES
+            順序排。前端的取法：off = 第一個 >= rank 的選項索引，
+            streak = streaks[選到的深度索引 - off]。
+            （不存 rank 以下的深度，因為那時候這一列根本不顯示。）
+      gone  [stock_id, prev_rank]，深度 STORE_N 的掉榜清單。
+            ★ 淺深度的掉榜前端自己補：「昨天第 30 名、今天第 80 名」在
+              深度 50 也是掉榜，但它在深度 300 的清單裡找不到（還在榜上）。
+              那種股票一定在 rows 裡且帶著 prev_rank，所以推得出來。
+
+    ★ 為什麼敢只存 streak：三個等價關係在 2026-12-01 的全部 168 個
+      (深度 x 榜 x 市場) 組合上實測 0 例外 ——
+        is_new <=> streak == 1
+        同一檔在不同深度算出的 move 完全一致
+        streak 隨深度單調不減
+      測試在 _dev/test_depth_streak.py，而且它是直接拿
+      ranking.marked() 的輸出逐筆對，不是對我自己的推算。
+
+    成本：168 次 marked() 約 0.7 秒（:memory: SQLite）。
+    """
+    from core import ranking
+    ch = ranking.TOP_CHOICES
+    # ★ 最深的顯示選項必須等於儲存深度，否則下拉選到 300 時沒有列可顯示。
+    assert ranking.STORE_N == max(ch), (ranking.STORE_N, ch)
+
+    per, deep, deep_gone = {}, [], []
+    for n in ch:
+        rows, gone = ranking.marked(conn, board, date, top_n=n, market=market)
+        per[n] = {r["stock_id"]: r for r in rows}
+        if n == ranking.STORE_N:
+            deep, deep_gone = rows, gone
+
+    out = []
+    for r in deep:
+        sid, rk = r["stock_id"], r["rank"]
+        streaks, mask = [], 0
+        for i, c in enumerate(ch):
+            if c < rk:
+                continue            # 這個深度看不到這一列
+            m = per[c][sid]         # rank <= c，一定在
+            streaks.append(m["streak"])
+            if m["is_back"]:
+                mask |= 1 << i
+        # prev_rank 與深度無關：深度 STORE_N 的 move 就是真正的排名差。
+        prev_rank = (rk + r["move"]) if r["move"] is not None else None
+        out.append([sid, rk, r["metric"], prev_rank, mask, streaks])
+    return out, [[g["stock_id"], g["prev_rank"]] for g in deep_gone]
+
+
 def dump_latest(conn, date):
     """最新交易日的完整快照。網頁一進來就載這個檔。"""
     from core import ranking
     boards = {}
     marks = {}
     for board in ranking.BOARDS:
-        rows, gone = ranking.marked(conn, board, date,
-                                    top_n=ranking.STORE_N)
-        boards[board] = [
-            [r["stock_id"], r["rank"], r["metric"], r["streak"],
-             1 if r["is_new"] else 0, 1 if r["is_back"] else 0,
-             r["move"] if r["move"] is not None else None]
-            for r in rows]
-        marks[board] = [[g["stock_id"], g["prev_rank"]] for g in gone]
+        boards[board], marks[board] = board_payload(conn, board, date)
     px = [list(r) for r in conn.execute(
         "SELECT stock_id,open,high,low,close,volume,amount,trades,chg "
         "FROM price_daily WHERE date=? ORDER BY stock_id", (date,))]
+    # ★ 一定要 ORDER BY：少了它，輸出順序取決於當次的插入順序
+    #   （當日抓取 vs 從月檔重建會不一樣），每次跑都整檔 git diff。
+    #   價格那條本來就有排序，這條漏了。
     val = [[r[0], r[1], r[2], r[3]] for r in conn.execute(
-        "SELECT stock_id,per,pbr,yield_pct FROM valuation_daily WHERE date=?",
-        (date,))]
+        "SELECT stock_id,per,pbr,yield_pct FROM valuation_daily "
+        "WHERE date=? ORDER BY stock_id", (date,))]
     return write(_p("latest.json"), {
         "date": date,
-        "board_fields": ["stock_id", "rank", "metric", "streak",
-                         "is_new", "is_back", "move"],
+        "board_fields": BOARD_ROW_FIELDS,
+        "top_choices": ranking.TOP_CHOICES,
         "boards": boards, "gone": marks,
         "price_fields": PRICE_FIELDS, "prices": px,
         "valuation_fields": VAL_FIELDS, "valuations": val,
@@ -360,21 +418,14 @@ def dump_markets(conn, date):
     for mk in ("twse", "tpex"):
         b, g = {}, {}
         for board in ranking.BOARDS:
-            rows, gn = ranking.marked(conn, board, date,
-                                      top_n=ranking.STORE_N, market=mk)
-            b[board] = [
-                [r["stock_id"], r["rank"], r["metric"], r["streak"],
-                 1 if r["is_new"] else 0, 1 if r["is_back"] else 0,
-                 r["move"] if r["move"] is not None else None]
-                for r in rows]
-            g[board] = [[x["stock_id"], x["prev_rank"]] for x in gn]
+            b[board], g[board] = board_payload(conn, board, date, market=mk)
         out[mk] = b
         gone[mk] = g
     return write(_p("markets.json"), {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "date": date,
-        "board_fields": ["stock_id", "rank", "metric", "streak",
-                         "is_new", "is_back", "move"],
+        "board_fields": BOARD_ROW_FIELDS,
+        "top_choices": ranking.TOP_CHOICES,
         "market_zh": ranking.MARKET_ZH,
         "boards": out, "gone": gone,
         "note": "上市與上櫃各自排名。全市場榜單在 latest.json，"
@@ -450,6 +501,9 @@ def dump_meta(conn, date, scheduled=None, started=None, notes=None,
         "board_days": q("SELECT COUNT(DISTINCT date) FROM rank_daily"),
         "store_n": ranking.STORE_N,
         "top_n": ranking.TOP_N,
+        # ★ 下拉選項從這裡帶給網頁，不要在 HTML 和 JS 各寫一份 ——
+        #   連續在榜天數是**按這些深度**算好的，選項和資料必須同源。
+        "top_choices": ranking.TOP_CHOICES,
         "boards": ranking.BOARDS,
         "board_zh": ranking.BOARD_ZH,
         # ★ 「指標值」每張榜是不同的東西，所以表頭要隨榜改名。

@@ -17,6 +17,12 @@
     board: 'volume', topN: 100, date: null,
     monthCache: {}, analysis: null,
     sortKey: 'rank', sortDesc: false,
+    /* ★ rows/gone 是「搜尋結果覆蓋榜單」用的，目前沒有地方寫入
+         （本機 GUI 才有搜尋）。★★ 要是以後有人往 S.rows 塞東西，
+         格式必須是 depthRow() 的輸出
+         [stock_id, rank, metric, streak, is_new, is_back, move]，
+         不是 latest.json 裡的原始列 —— 原始列的第 4 個欄位是
+         prev_rank，直接塞進來會把昨天的排名顯示成連續天數。 */
     rows: [], gone: []
   };
 
@@ -149,14 +155,18 @@
              + '</b>（資料本身的交易日）</span>');
     parts.push('<span><b>更新時間　' + esc(m.run_at_tpe || m.run_at || '—')
              + '</b>（自動抓取執行的時刻）</span>');
-    /* 官方的收盤資料是隔天台北清晨 5:30~6:00 才發布（實測夾出來的），
-       所以「當天看到當天」在物理上不可能。原本那句「還沒更新到今天」
-       永遠會出現，等於沒有資訊。改成顯示實際落後幾天，而且只有在
-       真的異常（超過一個連假的長度）時才標成警告色。 */
+    /* ★ 2026-12-03 更新理由：換成政府資料開放平臺之後，「當天看到當天」
+       **是可能的** —— 2026-12-01 的資料就是當天台北 13:47 抓到的
+       （見 data/probe_log.csv）。舊註解寫的「隔天清晨 5:30~6:00 才發布」
+       是舊的證交所端點（T+1），已經不是我們用的來源。
+       現在真正的落後原因是：上櫃要等約 16:00 ＋ GitHub 排程會延後
+       （實測延 14.5~21 小時，不固定）。
+       顯示實際落後幾天，只有真的異常（超過一個連假的長度）才標警告色。 */
     var age = m.age_days;
     if (typeof age === 'number' && age >= 1) {
       parts.push('<span' + (age > 4 ? ' class="lag"' : '') + '>落後　<b>'
-               + age + ' 天</b>（官方隔天清晨才發布，遇週末或連假會拉長）'
+               + age + ' 天</b>（上市當天約 14:00、上櫃約 16:00 才發布，'
+               + '加上 GitHub 排程會延後，遇週末或連假會再拉長）'
                + (age > 4 ? '　⚠ 比平常久，可能是連假，也可能是排程失準' : '')
                + '</span>');
     }
@@ -242,29 +252,89 @@
 
   /* ---------------- 榜單 ---------------- */
 
-  function boardRows() {
-    /* 欄位：[stock_id, rank, metric, streak, is_new, is_back, move]
+  /* ★★ 連續在榜天數隨「顯示前幾名」而變 ★★
+     「連續在前 50 名 5 天」和「連續在前 300 名 5 天」是兩件不同的事，
+     不能只把表格砍短。
+     2026-12-03 修掉的 bug：舊版一律顯示深度 300 的答案 —— 在預設的
+     前 100 名畫面上，1826 筆裡有 827 筆連續天數是錯的、370 筆的
+     「新進榜／回榜」判定是錯的（前 10 名畫面錯 64.7%）。
 
-       ★ 已知限制：streak / is_new / move 是用 store_n（300）算的，
-         使用者把顯示名次調小時**不會重算**。所以「連續在榜 5 天」
-         實際的意思是「連續在前 300 名 5 天」，不是「連續在前 50 名」。
-         （舊註解寫「見 recompute()」，但那個函式從來沒有實作過 ——
-          那是會誤導人的註解，改成實話。）
+     現在伺服器端把每個深度都算好（core/webstore.py 的 board_payload），
+     列的格式是 [stock_id, rank, metric, prev_rank, back_mask, streaks]，
+     streaks 只含「深度 >= 本列排名」的那幾個選項。
+     其餘三個值推出來（三個等價關係在 45,325 筆上實測 0 例外，
+     測試見 _dev/test_depth_streak.py）：
+       is_new  = streak === 1
+       move    = prev_rank - rank（**與深度無關**）
+       is_back = is_new 且 back_mask 的第 di 個 bit 是 1 */
 
-       ★ 全市場的榜在 latest.json（首次就載），
-         上市／上櫃的榜在 markets.json（切過去才載）。*/
+  function topChoices() {
+    return (S.meta && S.meta.top_choices)
+      || [10, 20, 30, 50, 100, 150, 200, 300];
+  }
+
+  /* 使用者選的深度在 TOP_CHOICES 裡的位置。
+     ★ 防呆：如果 S.topN 不是選項之一（理論上不會，下拉和 meta 都同源），
+       退回**最大的、不超過它的**選項 —— 寧可少算幾天，也不要宣稱一個
+       比畫面更深的深度。 */
+  function depthIdx() {
+    var ch = topChoices(), i = -1, k;
+    for (k = 0; k < ch.length; k++) { if (ch[k] <= S.topN) i = k; }
+    return i < 0 ? 0 : i;
+  }
+
+  function depthRow(r, di, ch) {
+    /* 新格式 -> 舊格式 [stock_id, rank, metric, streak, is_new, is_back, move]
+       （舊格式留著，排序／渲染／CSV 匯出就都不用改） */
+    var rk = r[1], off = 0, s;
+    while (off < ch.length && ch[off] < rk) { off++; }
+    if (di < off) { di = off; }        /* 防呆，見 depthIdx() */
+    s = (r[5] || [])[di - off];
+    if (s === undefined) { s = 1; }    /* 資料缺漏時當新進榜，不要顯示 NaN */
+    var isNew = s === 1;
+    var prev = r[3];
+    return [r[0], rk, r[2], s, isNew ? 1 : 0,
+            (isNew && ((r[4] >> di) & 1)) ? 1 : 0,
+            (isNew || prev === null || prev === undefined) ? null : prev - rk];
+  }
+
+  /* 原始列（未依深度換算）。掉榜清單要用到，所以單獨拉出來。
+     ★ 全市場的榜在 latest.json（首次就載），
+       上市／上櫃的榜在 markets.json（切過去才載）。*/
+  function boardRaw() {
     var src = (S.market === 'all')
       ? (S.latest.boards || {})
       : (((S.markets || {}).boards || {})[S.market] || {});
-    var raw = src[S.board] || [];
-    return raw.filter(function (r) { return r[1] <= S.topN; });
+    return src[S.board] || [];
+  }
+
+  function boardRows() {
+    var ch = topChoices(), di = depthIdx();
+    return boardRaw().filter(function (r) {
+      return r[1] <= S.topN;
+    }).map(function (r) { return depthRow(r, di, ch); });
   }
 
   function goneRows() {
+    /* ★ 掉榜也隨深度而變，而且不是「把深度 300 的清單砍短」就好：
+       「昨天第 30 名、今天第 80 名」在顯示前 50 名時**是**掉榜，
+       但它在深度 300 的掉榜清單裡找不到（它今天還在榜上）。
+       那種股票一定在今天的列裡並帶著 prev_rank，所以補得出來。 */
     var src = (S.market === 'all')
       ? (S.latest.gone || {})
       : (((S.markets || {}).gone || {})[S.market] || {});
-    return src[S.board] || [];
+    var out = (src[S.board] || []).filter(function (g) {
+      return g[1] <= S.topN;
+    });
+    boardRaw().forEach(function (r) {
+      var prev = r[3];
+      if (r[1] > S.topN && prev !== null && prev !== undefined
+          && prev <= S.topN) {
+        out.push([r[0], prev]);
+      }
+    });
+    out.sort(function (a, b) { return a[1] - b[1]; });
+    return out;
   }
 
   /* 延後載入 markets.json（約 89 KB）。
@@ -350,7 +420,10 @@
 
     $('#board-note').textContent =
       '顯示前 ' + S.topN + ' 名，實際 ' + sorted.length + ' 筆'
-      + (sorted.length < S.topN ? '（當天符合條件的就這麼多）' : '');
+      + (sorted.length < S.topN ? '（當天符合條件的就這麼多）' : '')
+      /* ★ 深度換了，「連續在榜」的意思也換了 —— 要寫出來，
+           否則使用者會以為天數整排變小是資料壞了。 */
+      + '；連續在榜 ＝ 連續在「前 ' + S.topN + ' 名」裡幾個交易日';
 
     [].forEach.call(document.querySelectorAll('#board-table thead th'),
       function (th) {
@@ -1402,9 +1475,18 @@
       + '直接用的話「前 100 檔股票」會有三分之二不是股票。</p></div>';
 
     html += '<div class="card"><h2>資料更新</h2><dl class="kv">'
-      + '<dt>自動抓取</dt><dd>每 2 小時檢查一次（每天，含週末）。'
-      + '官方的收盤資料約在<b>隔天台灣時間清晨 5:30~6:00</b> 才發布，'
-      + '所以本站最快也是隔天早上才會出現前一個交易日的資料</dd>'
+      + '<dt>自動抓取</dt><dd>排程一天 3 次（每天，含週末）。'
+      /* ★ 不要寫成固定時間：GitHub 的免費排程會延後，而且延得不穩定。
+           實測 2026-12-01 那三次延後約 14.5 小時、12-02 那三次延後約
+           21~22 小時（兩天都 3 次全到，但差了 7 小時）。
+           寫一個假的固定時間比不寫更糟。 */
+      + '★ GitHub 的免費排程會<b>延後</b>，而且延多久不固定 —— '
+      + '實測同樣的排程，一天延後約 14.5 小時、隔一天延後約 21 小時，'
+      + '所以實際更新到的時間每天不一樣</dd>'
+      + '<dt>官方發布時間</dt><dd>上市走政府資料開放平臺，<b>當天約 14:00</b> '
+      + '就有；上櫃要等<b>約 16:00</b>。所以下午那兩個小時會出現'
+      + '「只有上市」的半套日期 —— 等另一邊補上就會自動完整，'
+      + '在那之前榜單仍以前一個完整交易日為準</dd>'
       + '<dt>資料日期</dt><dd>' + esc(m.data_date || '—') + '</dd>'
       + '<dt>累積天數</dt><dd>' + esc(m.trading_days || 0) + ' 個交易日'
       + (m.first_date ? '（自 ' + esc(m.first_date) + ' 起）' : '') + '</dd>'
