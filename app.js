@@ -544,7 +544,10 @@
       + '</select></label>'
       + '<span class="muted">　名單共 ' + all.length + ' 檔'
       + '（前 ' + (o.n || 60) + ' 名，加上官方標到但沒進前 '
-      + (o.n || 60) + ' 的）</span></div>';
+      + (o.n || 60) + ' 的）</span>'
+      + '<span class="grow"></span>'
+      + '<button id="watch-codes" class="btn">複製代號清單</button>'
+      + '<button id="watch-csv" class="btn">下載 CSV</button></div>';
 
     html += '<div class="tablewrap"><table><thead><tr>'
       + '<th class="nosort">#</th><th class="nosort">代號</th>'
@@ -575,6 +578,8 @@
         : (parseInt(this.value, 10) || 20);
       renderWatch();
     });
+    $('#watch-codes').addEventListener('click', copyWatch);
+    $('#watch-csv').addEventListener('click', csvWatch);
   }
 
   /* ---------------- 歷史排名 ---------------- */
@@ -679,6 +684,9 @@
       + '<label>　顯示前　' + histSelect('hist-n',
           HIST_NS.map(function (v) { return [String(v), v + ' 名']; }),
           String(n)) + '</label>'
+      + '<span class="grow"></span>'
+      + '<button id="hist-codes" class="btn">複製代號清單</button>'
+      + '<button id="hist-csv" class="btn">下載 CSV</button>'
       + '</div><div id="hist-box"></div></div>';
     $('#hist-body').innerHTML = html;
 
@@ -694,6 +702,8 @@
     $('#hist-n').addEventListener('change', function () {
       S.histN = parseInt(this.value, 10) || 100; renderHist();
     });
+    $('#hist-codes').addEventListener('click', copyHist);
+    $('#hist-csv').addEventListener('click', csvHist);
 
     /* 月檔沒載過就先顯示進度 —— 1.7 MB 在慢一點的連線上會有感。 */
     if (!S.monthCache[ym]) {
@@ -1563,6 +1573,154 @@
     a.download = S.latest.date + '_' + zh + '_前' + S.topN + '名.csv';
     a.click();
     URL.revokeObjectURL(a.href);
+  }
+
+  /* ---------------- 複製／匯出（觀察名單、歷史排名共用） ---------------- */
+
+  /* 按鈕按下後暫時改字當回饋，1.8 秒後還原（和主榜 copyCodes 一致）。 */
+  function flashBtn(id, msg, restore) {
+    var b = document.getElementById(id);
+    if (!b) { return; }
+    b.textContent = msg;
+    setTimeout(function () { b.textContent = restore; }, 1800);
+  }
+
+  /* 代號陣列 -> 剪貼簿（逗號分隔，和主榜一致）。 */
+  function copyCodesTo(codes, id, restore) {
+    navigator.clipboard.writeText(codes.join(',')).then(function () {
+      flashBtn(id, '已複製 ' + codes.length + ' 檔', restore);
+    });
+  }
+
+  /* 共用的 CSV 下載：前置 BOM 讓 Excel 正確辨識 UTF-8 中文。 */
+  function saveCsv(lines, filename) {
+    var blob = new Blob(['\ufeff' + lines.join('\n')],
+                        { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  /* 一個 CSV 欄位：含逗號／引號／換行時才加引號並跳脫，否則原樣。 */
+  function csvField(s) {
+    s = String(s === null || s === undefined ? '' : s);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  /* 數值欄位：null/undefined 給空字串（不要印「—」到 CSV）。 */
+  function csvFnum(v, dp) {
+    return (v === null || v === undefined)
+      ? '' : v.toFixed(dp === undefined ? 2 : dp);
+  }
+
+  /* --- 觀察名單 --- */
+
+  /* 目前畫面上顯示的那幾檔（跟著「顯示 N 檔」下拉），連同欄位索引表。
+     和 renderWatch 用同一套算法，確保複製／匯出 == 看到的。 */
+  function watchShownRows() {
+    var o = S.watch;
+    if (!o || !o.rows) { return { F: {}, shown: [] }; }
+    var F = {};
+    (o.fields || []).forEach(function (f, i) { F[f] = i; });
+    var nSel = S.watchN === undefined ? 20 : S.watchN;
+    var all = o.rows || [];
+    return { F: F, shown: all.slice(0, nSel === 'all' ? all.length : nSel) };
+  }
+
+  function copyWatch() {
+    var w = watchShownRows(), F = w.F;
+    if (!w.shown.length) {
+      flashBtn('watch-codes', '沒有可複製的資料', '複製代號清單');
+      return;
+    }
+    copyCodesTo(w.shown.map(function (r) { return r[F.stock_id]; }),
+                'watch-codes', '複製代號清單');
+  }
+
+  function csvWatch() {
+    var w = watchShownRows(), F = w.F, nm = names(), o = S.watch || {};
+    if (!w.shown.length) {
+      flashBtn('watch-csv', '沒有可匯出的資料', '下載 CSV');
+      return;
+    }
+    var lines = ['# 收盤價是 ' + (o.date || '') + ' 的收盤，不是現價',
+                 ['排名', '代號', '名稱', '市場', '收盤價', '六日漲跌幅(%)',
+                  '爆量倍數', '同業PBR倍數', '本益比', '官方'].join(',')];
+    w.shown.forEach(function (r, i) {
+      var flag = r[F.flag]
+        ? r[F.flag].split('+').map(function (k) { return FLAG_ZH[k] || k; })
+            .join('／')
+        : '';
+      lines.push([
+        i + 1,
+        '="' + r[F.stock_id] + '"',   /* 文字格式，Excel 才不會吃掉開頭的 0 */
+        csvField(nm[r[F.stock_id]] || r[F.name] || ''),
+        (r[F.market] === 'twse' ? '上市' : '上櫃'),
+        csvFnum(r[F.close]),
+        csvFnum(r[F.chg6]),
+        csvFnum(r[F.ratio]),
+        csvFnum(r[F.pbr_x]),
+        csvFnum(r[F.per]),
+        csvField(flag)
+      ].join(','));
+    });
+    var nSel = S.watchN === undefined ? 20 : S.watchN;
+    saveCsv(lines, '觀察名單_' + (o.date || '') + '_'
+      + (nSel === 'all' ? '全部' : '前' + nSel + '名') + '.csv');
+  }
+
+  /* --- 歷史排名 --- */
+
+  /* 目前畫面上那張表的資料（跟著日期／市場／榜別／顯示前N 四個下拉）。
+     和 histTable 用同一套取值，確保複製／匯出 == 看到的。 */
+  function histShownRows() {
+    var dates = histDates();
+    var d = (S.date && dates.indexOf(S.date) >= 0) ? S.date : dates[0];
+    var ym = d ? d.slice(0, 7) : '';
+    var mkt = S.histMkt || 'all';
+    var board = S.histBoard || (S.meta.boards || ['volume'])[0];
+    var n = S.histN || 100;
+    var mo = S.monthCache[ym] || {};
+    var day = (mo.days || {})[d] || {};
+    return {
+      d: d, mkt: mkt, board: board, n: n,
+      rows: ((day[mkt] || {})[board] || []).slice(0, n),
+      px: (mo.close || {})[d], hasPx: !!(mo.close || {})[d]
+    };
+  }
+
+  function copyHist() {
+    var h = histShownRows();
+    if (!h.rows.length) {
+      flashBtn('hist-codes', '這張表沒有資料', '複製代號清單');
+      return;
+    }
+    copyCodesTo(h.rows.map(function (r) { return r[0]; }),
+                'hist-codes', '複製代號清單');
+  }
+
+  function csvHist() {
+    var h = histShownRows();
+    if (!h.rows.length) {
+      flashBtn('hist-csv', '這張表沒有資料', '下載 CSV');
+      return;
+    }
+    var nm = names(), unit = metricUnit(h.board);
+    var zh = (S.meta && S.meta.board_zh) || {};
+    var header = ['排名', '代號', '名稱'];
+    if (h.hasPx) { header.push('收盤價'); }
+    header.push(metricLabel(h.board));
+    var lines = ['# 收盤價是 ' + h.d + ' 的收盤價，不是現價', header.join(',')];
+    h.rows.forEach(function (r) {
+      var row = [r[1], '="' + r[0] + '"', csvField(nm[r[0]] || '')];
+      if (h.hasPx) { row.push(csvFnum(h.px[r[0]])); }
+      row.push(csvNum(money(r[2], unit)));
+      lines.push(row.join(','));
+    });
+    saveCsv(lines, h.d + '_' + (zh[h.board] || h.board)
+      + '_前' + h.n + '名.csv');
   }
 
   /* ---------------- 提示框 ---------------- */
