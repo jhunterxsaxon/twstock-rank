@@ -765,6 +765,7 @@ def main(argv=None):
     log("算技術指標…")
     ws.dump_technical(conn, progress=log)
     ws.dump_glossary()          # 名詞說明與本機 GUI 共用同一份
+    ws.dump_holidays(conn)      # 休市日曆累積存檔（端點翻年也不會丟，見 webstore）
 
     part2 = db.partial_days(conn)
     if part2:

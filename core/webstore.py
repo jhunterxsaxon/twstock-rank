@@ -112,6 +112,74 @@ def save_month(kind, ym, obj):
     return write(_p(kind, ym + ".json"), obj)
 
 
+# ---------------- 休市日曆 ----------------
+
+def read_manual_holidays():
+    """使用者手動維護的休市日（data/holidays_manual.json）。
+
+    ★ 為什麼需要（2026-12-30）
+    官方 holidaySchedule 端點只回「即將到來的年度」—— 年底一翻年，
+    今年底還沒過完的休市日就從端點消失了（實測 12/30 抓到的 29 筆
+    全是 2027，一筆 2026 都沒有）。像 2026-12-25（行憲紀念日）就這樣
+    被捲掉，missing_days 會把它誤報成「漏掉的交易日」。
+    這份檔就是補「官方日曆漏掉、但確定休市」的日子，
+    使用者在 GitHub 上直接編輯即可，下次抓取就生效。
+
+    容錯：檔案可以不存在；dates 的每一筆可以是字串 "2026-12-25"，
+    也可以是物件 {"date":..,"name":..,"note":..}。
+    """
+    obj = read(_p("holidays_manual.json"), default={}) or {}
+    out = []
+    for item in (obj.get("dates") or []):
+        if isinstance(item, str):
+            d, nm, note = item.strip(), "手動", ""
+        elif isinstance(item, dict):
+            d = str(item.get("date", "")).strip()
+            nm = (str(item.get("name", "")).strip() or "手動")
+            note = str(item.get("note", "")).strip()
+        else:
+            continue
+        if d:
+            out.append((d, nm, note))
+    return out
+
+
+def load_holidays_into_db(conn):
+    """把累積的 holidays.json 與使用者手動的 holidays_manual.json
+    都灌進 holiday 表。missing_days 讀這張表來排除休市日。
+
+    ★ 之所以要「累積的那份」：見 dump_holidays 的說明。"""
+    obj = read(_p("holidays.json"), default={}) or {}
+    rows = [(r[0], r[1], r[2]) for r in (obj.get("rows") or [])]
+    rows += read_manual_holidays()
+    if rows:
+        conn.executemany(
+            "INSERT OR REPLACE INTO holiday (date,name,note) VALUES (?,?,?)",
+            rows)
+
+
+def dump_holidays(conn):
+    """把休市日曆存成 data/holidays.json，讓它**跨執行累積**。
+
+    ★ 為什麼要存（2026-12-30）
+    官方端點只回即將到來的年度（見 read_manual_holidays），而休市表
+    以前每次執行都重抓、不留存，所以端點一翻年，今年底的休市日就全丟。
+    存成 JSON 累積之後，趁端點還有新年度時先存下來，翻年也不會丟 ——
+    這是「以後不再復發」的那一半（手動檔負責補已經丟掉的那一個）。
+
+    ★ 不含手動清單
+    手動清單（holidays_manual.json）是使用者可增可刪的；若把它也寫進
+    這裡，使用者「刪掉」就會失效（刪了還留著）。所以這裡只存官方 feed
+    來源的，手動那份每次載入時另外併（load_holidays_into_db）。
+    """
+    manual = {d for d, _, _ in read_manual_holidays()}
+    rows = [[r[0], r[1], r[2]] for r in conn.execute(
+        "SELECT date, name, note FROM holiday ORDER BY date")
+        if r[0] not in manual]
+    return write(_p("holidays.json"),
+                 {"fields": ["date", "name", "note"], "rows": rows})
+
+
 # ---------------- 匯入 SQLite ----------------
 
 def load_into_db(conn, limit_months=None):
@@ -184,6 +252,10 @@ def load_into_db(conn, limit_months=None):
         conn.executemany(
             "INSERT OR REPLACE INTO benchmark_daily (code,date,close) "
             "VALUES (?,?,?)", [(code, d, v) for d, v in series.items()])
+
+    # ★ 休市日曆要載回來，否則 missing_days 的休市表是空的，
+    #   任何真休市日都會被誤報成「漏掉的交易日」。
+    load_holidays_into_db(conn)
 
     conn.commit()
     return len(days)
