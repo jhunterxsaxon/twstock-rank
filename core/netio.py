@@ -18,6 +18,7 @@ Python 3.13 起 `ssl.create_default_context()` 預設開啟 `VERIFY_X509_STRICT`
 
 curl 之所以沒事，是因為它不做這項 RFC 5280 的嚴格檢查。
 """
+import http.client
 import json
 import ssl
 import time
@@ -114,7 +115,11 @@ def _request(url, params=None, headers=None, accept="application/json",
             if 400 <= e.code < 500 and e.code != 429:
                 raise FetchError(f"HTTP {e.code}（4xx 不重試）{body[:200]}")
             last = FetchError(f"HTTP {e.code} {body[:200]}")
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException) as e:
+            # http.client.HTTPException 涵蓋 IncompleteRead（下載到一半被
+            # 中斷）、RemoteDisconnected 等連線層瞬斷 —— 這些不屬於 OSError，
+            # 本來會逃過重試一次就失敗（2026-12-30 白名單撞過 IncompleteRead）。
             last = FetchError(f"{type(e).__name__}: {e}")
         if attempt < retries:
             time.sleep(backoff * (2 ** attempt))
